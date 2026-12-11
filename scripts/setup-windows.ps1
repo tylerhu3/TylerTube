@@ -96,11 +96,17 @@ function Test-Command([string]$Name) {
     return [bool](Get-Command $Name -ErrorAction SilentlyContinue)
 }
 
-function Get-CmdOutput([string]$Exe, [string[]]$Args) {
+function Get-CmdOutput([string]$Exe, [string[]]$CmdArgs) {
     try {
-        $out = & $Exe @Args 2>&1
-        if ($LASTEXITCODE -eq 0) {
-            return ($out | Out-String).Trim()
+        $prevPref = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            $out = & $Exe @CmdArgs 2>&1
+            if ($LASTEXITCODE -eq 0) {
+                return ($out | Out-String).Trim()
+            }
+        } finally {
+            $ErrorActionPreference = $prevPref
         }
     } catch {
         # ignore
@@ -135,13 +141,16 @@ function Install-WingetPackage {
     Write-Info "Installing $DisplayName via winget ($PackageId)..."
     try {
         & winget install --id $PackageId --exact --accept-source-agreements --accept-package-agreements --silent
-        if ($LASTEXITCODE -ne 0) {
+        # 0 = installed, -1978335189 (0x8A15002B) = already installed / no update found
+        $alreadyPresent = ($LASTEXITCODE -eq -1978335189)
+        if ($LASTEXITCODE -ne 0 -and -not $alreadyPresent) {
             # Retry once without --silent in case the installer requires interactive UI
             Write-Warn "Silent install returned exit $LASTEXITCODE; retrying interactively..."
             & winget install --id $PackageId --exact --accept-source-agreements --accept-package-agreements
+            $alreadyPresent = ($LASTEXITCODE -eq -1978335189)
         }
         Refresh-SessionPath
-        if ($LASTEXITCODE -eq 0) {
+        if ($LASTEXITCODE -eq 0 -or $alreadyPresent) {
             return $true
         }
         Write-Fail "winget failed to install $DisplayName (exit $LASTEXITCODE)."
@@ -435,7 +444,7 @@ if ($InRepo) {
                 $NewlyInstalled.Add("redirect-site/ submodule")
             } else {
                 Write-Warn "Could not auto-initialize redirect-site/ (likely needs GitHub sign-in)."
-                $ManualActions.Add("redirect-site/ repo: Sign in to GitHub for Git, then run 'git submodule update --init --recursive' (or 'git clone https://github.com/tylerhu3/RedirectUrl.git redirect-site').")
+                $ManualActions.Add("redirect-site/ repo: Sign in to GitHub for Git, then run 'git submodule update --init --recursive' (or 'git clone https://github.com/tylerhu3/RedirectUrl-TylerTube.git redirect-site').")
             }
         }
 
@@ -451,13 +460,13 @@ if ($InRepo) {
             }
 
             $env:GIT_TERMINAL_PROMPT = "0"
-            $lsRemote = Get-CmdOutput "git" @("ls-remote", "https://github.com/tylerhu3/RedirectUrl.git", "HEAD")
+            $lsRemote = Get-CmdOutput "git" @("ls-remote", "https://github.com/tylerhu3/RedirectUrl-TylerTube.git", "HEAD")
             Remove-Item Env:\GIT_TERMINAL_PROMPT -ErrorAction SilentlyContinue
             if (-not $lsRemote) {
-                Write-Warn "Non-interactive Git access to github.com/tylerhu3/RedirectUrl.git did not succeed."
+                Write-Warn "Non-interactive Git access to github.com/tylerhu3/RedirectUrl-TylerTube.git did not succeed."
                 $ManualActions.Add("GitHub auth: Authenticate Git Credential Manager so scripts/tunnel.mjs can push without prompting (e.g. run 'git -C redirect-site fetch origin' once and complete the browser login).")
             } else {
-                Write-Ok "Git can reach github.com/tylerhu3/RedirectUrl.git non-interactively"
+                Write-Ok "Git can reach github.com/tylerhu3/RedirectUrl-TylerTube.git non-interactively"
             }
         }
 
@@ -526,7 +535,7 @@ Write-Host @"
 2. Make sure the redirect-site/ repo is cloned and Git can push to GitHub:
    cd "$RepoRoot"
    git submodule update --init --recursive
-   # (Or if cloned without submodules: git clone https://github.com/tylerhu3/RedirectUrl.git redirect-site)
+   # (Or if cloned without submodules: git clone https://github.com/tylerhu3/RedirectUrl-TylerTube.git redirect-site)
    git -C redirect-site fetch origin   # triggers GitHub login once if not signed in yet
 
 3. Copy your media and optional secrets from your Mac:

@@ -19,7 +19,13 @@ const ICONS = {
   theater:
     "M19 6H5c-1.1 0-2 .9-2 2v8c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2zm0 10H5V8h14v8z",
   fsExit: "M5 16h3v3h2v-5H5v2zm3-8H5v2h5V5H8v3zm6 11h2v-3h3v-2h-5v5zm2-11V5h-2v5h5V8h-3z",
-  fsEnter: "M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z"
+  fsEnter: "M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z",
+  prev: "M6 6h2v12H6zm3.5 6 8.5 6V6z",
+  next: "M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z",
+  expand:
+    "M15 3h6v6h-2V6.41l-5.29 5.3-1.42-1.42L17.59 5H15V3zM3 21v-6h2v2.59l5.29-5.3 1.42 1.42L6.41 19H9v2H3z",
+  close:
+    "M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"
 };
 
 const BEZEL_ICON = { play: ICONS.play, pause: ICONS.pause, mute: ICONS.mute, unmute: ICONS.volHigh };
@@ -219,6 +225,106 @@ export function ControlBar({
         <button type="button" className="yt-btn" onClick={onToggleFullscreen} title="Full screen (f)">
           <svg viewBox="0 0 24 24">
             <path d={isFullscreen ? ICONS.fsExit : ICONS.fsEnter} />
+          </svg>
+        </button>
+      </div>
+    </div>
+  );
+}
+
+export function MiniPlayerOverlay({
+  isPaused,
+  isEnded,
+  canNavigate = true,
+  onTogglePlay,
+  onPrev,
+  onNext,
+  onExpand,
+  onClose
+}) {
+  return (
+    <div className="yt-mini-overlay">
+      <div className="yt-mini-top">
+        {onExpand && (
+          <button
+            type="button"
+            className="yt-mini-icon-btn"
+            onClick={(e) => {
+              e.stopPropagation();
+              onExpand();
+            }}
+            title="Expand (S)"
+            aria-label="Return to normal player"
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d={ICONS.expand} />
+            </svg>
+          </button>
+        )}
+        <div className="yt-mini-top-spacer" />
+        {onClose && (
+          <button
+            type="button"
+            className="yt-mini-icon-btn"
+            onClick={(e) => {
+              e.stopPropagation();
+              onClose();
+            }}
+            title="Close"
+            aria-label="Close player"
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d={ICONS.close} />
+            </svg>
+          </button>
+        )}
+      </div>
+
+      <div className="yt-mini-center">
+        <button
+          type="button"
+          className="yt-mini-ctrl-btn"
+          onClick={(e) => {
+            e.stopPropagation();
+            onPrev?.();
+          }}
+          disabled={!canNavigate}
+          title={canNavigate ? "Previous" : "No previous video"}
+          aria-label="Previous video"
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d={ICONS.prev} />
+          </svg>
+        </button>
+
+        <button
+          type="button"
+          className="yt-mini-ctrl-btn yt-mini-play-btn"
+          onClick={(e) => {
+            e.stopPropagation();
+            onTogglePlay?.();
+          }}
+          title={isEnded ? "Replay" : isPaused ? "Play (k)" : "Pause (k)"}
+          aria-label={isEnded ? "Replay" : isPaused ? "Play" : "Pause"}
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d={isEnded ? ICONS.replay : isPaused ? ICONS.play : ICONS.pause} />
+          </svg>
+        </button>
+
+        <button
+          type="button"
+          className="yt-mini-ctrl-btn"
+          onClick={(e) => {
+            e.stopPropagation();
+            onNext?.();
+          }}
+          disabled={!canNavigate}
+          title={canNavigate ? "Next" : "No next video"}
+          aria-label="Next video"
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d={ICONS.next} />
           </svg>
         </button>
       </div>

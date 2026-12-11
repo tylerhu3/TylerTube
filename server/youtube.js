@@ -7,6 +7,7 @@ import { getValidAccessToken } from "./auth.js";
 import {
   fetchUserSubscriptionsFeed,
   fetchUserLikedVideos,
+  fetchUserHomeFeed,
   fetchUserShortsFeed,
   fetchUserPlaylists,
   fetchUserPlaylistItems
@@ -16,6 +17,18 @@ import {
   parseTakeoutWatchHistory,
   validateCookiesBrowser
 } from "./youtube-history.js";
+import {
+  fetchYouTubeCommentsViaYtDlp,
+  clearYouTubeCommentsCache,
+  normalizeCommentSort,
+  clampCommentLimit
+} from "./youtube-comments.js";
+import {
+  filterEnglishVideos,
+  hasNonLatinScript,
+  isLikelyEnglishText,
+  parseEnglishOnlyParam
+} from "./youtube-language.js";
 
 let cachedYtDlpPath = null;
 
@@ -155,6 +168,7 @@ export function clearYouTubeCaches() {
   inFlightInfo.clear();
   searchCache.clear();
   playlistCache.clear();
+  clearYouTubeCommentsCache();
 }
 
 export function invalidateYouTubeCache(videoId) {
@@ -216,9 +230,160 @@ function formatResolution(f) {
   return h;
 }
 
+const IGNORED_AUDIO_LANG_CODES = new Set(["", "und", "zxx", "mul"]);
+
+function parseUrlXtags(url) {
+  if (!url || typeof url !== "string") return { acont: "", lang: "" };
+  try {
+    const xtags = new URL(url).searchParams.get("xtags") || "";
+    if (!xtags) return { acont: "", lang: "" };
+    let acont = "";
+    let lang = "";
+    for (const part of xtags.split(":")) {
+      const eq = part.indexOf("=");
+      if (eq <= 0) continue;
+      const key = part.slice(0, eq).trim().toLowerCase();
+      const val = part.slice(eq + 1).trim();
+      if (key === "acont") acont = val.toLowerCase();
+      else if (key === "lang") lang = val;
+    }
+    return { acont, lang };
+  } catch {
+    return { acont: "", lang: "" };
+  }
+}
+
+function normalizeAudioLangCode(code) {
+  const clean = String(code || "").trim().toLowerCase().replace(/_/g, "-");
+  if (!clean || IGNORED_AUDIO_LANG_CODES.has(clean)) return "";
+  return clean;
+}
+
+function baseAudioLang(code) {
+  const norm = normalizeAudioLangCode(code);
+  return norm ? norm.split("-")[0] : "";
+}
+
+function matchesAudioLang(code, targetLang) {
+  const targetBase = baseAudioLang(targetLang);
+  const actualBase = baseAudioLang(code);
+  if (!targetBase || !actualBase) return null;
+  return actualBase === targetBase;
+}
+
+function getFormatAudioMeta(f) {
+  const xtags = parseUrlXtags(f?.url);
+  const note = String(f?.format_note || "");
+  const noteLower = note.toLowerCase();
+  const formatIdLower = String(f?.format_id || "").toLowerCase();
+  const rawLangPref = f?.language_preference;
+  const hasLangPref =
+    rawLangPref !== null &&
+    rawLangPref !== undefined &&
+    rawLangPref !== "" &&
+    Number.isFinite(Number(rawLangPref));
+  const langPref = hasLangPref ? Number(rawLangPref) : null;
+
+  let lang = normalizeAudioLangCode(f?.language) || normalizeAudioLangCode(xtags.lang);
+  if (!lang && /\benglish\b/i.test(note)) {
+    lang = "en";
+  }
+
+  const isDescriptive =
+    xtags.acont === "descriptive" ||
+    /\bdescriptive\b/i.test(noteLower) ||
+    (langPref !== null && langPref <= -5);
+
+  const isDubbed =
+    xtags.acont === "dubbed" ||
+    xtags.acont === "dubbed-auto" ||
+    /\b(auto-)?dubbed\b/i.test(noteLower);
+
+  const isOriginalOrDefault =
+    !isDescriptive &&
+    !isDubbed &&
+    (xtags.acont === "original" ||
+      (langPref !== null && langPref > 0) ||
+      /\boriginal\b/i.test(noteLower) ||
+      /\(default\)/i.test(noteLower) ||
+      /\bdefault\b/i.test(noteLower));
+
+  const isDrc = formatIdLower.includes("drc") || /\bdrc\b/i.test(noteLower);
+
+  return {
+    lang,
+    baseLang: baseAudioLang(lang),
+    langPref,
+    isDescriptive,
+    isDubbed,
+    isOriginalOrDefault,
+    isDrc
+  };
+}
+
+function hasLanguageDifferentiation(annotatedList, preferredLanguage) {
+  const baseLangs = new Set();
+  let sawOriginalOrDefault = false;
+  let sawDubbed = false;
+  let sawNonPreferred = false;
+  const langPrefs = new Set();
+
+  for (const item of annotatedList) {
+    const m = item.meta;
+    if (m.baseLang) baseLangs.add(m.baseLang);
+    if (m.isOriginalOrDefault) sawOriginalOrDefault = true;
+    if (m.isDubbed) sawDubbed = true;
+    if (m.langPref !== null) langPrefs.add(m.langPref);
+    if (preferredLanguage && matchesAudioLang(m.lang, preferredLanguage) === false) {
+      sawNonPreferred = true;
+    }
+  }
+
+  return (
+    baseLangs.size > 1 ||
+    sawNonPreferred ||
+    sawDubbed ||
+    (sawOriginalOrDefault && (baseLangs.size >= 1 || langPrefs.size > 1)) ||
+    langPrefs.size > 1
+  );
+}
+
+// Ranks an audio track for multi-language YouTube videos:
+//   5: Preferred language (default: English) AND original/default
+//   4: Preferred language (non-descriptive), or single-language pool
+//   3: Original/default track in the video's native language
+//   2: Unlabeled non-dubbed track
+//   1: Other non-preferred language dub
+//   0: Descriptive audio (audio description)
+function computeAudioTier(meta, { preferredLanguage, videoLanguage, isMultiLang }) {
+  if (meta.isDescriptive) return 0;
+  if (!isMultiLang) return 4;
+
+  const prefMatch = preferredLanguage ? matchesAudioLang(meta.lang, preferredLanguage) : null;
+  if (prefMatch === true) {
+    return meta.isOriginalOrDefault ? 5 : 4;
+  }
+
+  const videoMatch = videoLanguage ? matchesAudioLang(meta.lang, videoLanguage) : null;
+  if (meta.isOriginalOrDefault || (videoMatch === true && !meta.isDubbed)) {
+    return 3;
+  }
+
+  if (prefMatch === null && !meta.isDubbed) {
+    return 2;
+  }
+
+  return 1;
+}
+
 // Pure selector: picks the best video + audio stream URLs for a target max height.
-// Prefers direct HTTPS (fast HTTP Range seeking) and avoids AV1 when VP9/H.264 is available.
-export function selectYouTubeStreams(formats, quality = 720) {
+// Prefers direct HTTPS (fast HTTP Range seeking), avoids AV1 when VP9/H.264 is available,
+// and selects English (default) / original audio tracks over dubbed or descriptive tracks.
+export function selectYouTubeStreams(
+  formats,
+  quality = 720,
+  { preferredLanguage = "en", videoLanguage = null } = {}
+) {
   if (!Array.isArray(formats) || formats.length === 0) return null;
   const maxHeight = Math.max(144, Number(quality) || 720);
 
@@ -254,20 +419,49 @@ export function selectYouTubeStreams(formats, quality = 720) {
 
     const pickAudio = (list) => {
       if (!list.length) return null;
-      return [...list].sort((a, b) => {
-        const opusA = String(a.acodec || "").toLowerCase().includes("opus") ? 1 : 0;
-        const opusB = String(b.acodec || "").toLowerCase().includes("opus") ? 1 : 0;
+      const annotated = list.map((f) => ({ f, meta: getFormatAudioMeta(f) }));
+      const isMultiLang = hasLanguageDifferentiation(annotated, preferredLanguage);
+      for (const item of annotated) {
+        item.tier = computeAudioTier(item.meta, { preferredLanguage, videoLanguage, isMultiLang });
+      }
+      annotated.sort((a, b) => {
+        if (b.tier !== a.tier) return b.tier - a.tier;
+        const lpA = a.meta.langPref === null ? -1 : a.meta.langPref;
+        const lpB = b.meta.langPref === null ? -1 : b.meta.langPref;
+        if (lpB !== lpA) return lpB - lpA;
+        const nonDrcA = a.meta.isDrc ? 0 : 1;
+        const nonDrcB = b.meta.isDrc ? 0 : 1;
+        if (nonDrcB !== nonDrcA) return nonDrcB - nonDrcA;
+        const opusA = String(a.f.acodec || "").toLowerCase().includes("opus") ? 1 : 0;
+        const opusB = String(b.f.acodec || "").toLowerCase().includes("opus") ? 1 : 0;
         if (opusB !== opusA) return opusB - opusA;
-        return (Number(b.abr) || Number(b.tbr) || 0) - (Number(a.abr) || Number(a.tbr) || 0);
-      })[0];
+        return (Number(b.f.abr) || Number(b.f.tbr) || 0) - (Number(a.f.abr) || Number(a.f.tbr) || 0);
+      });
+      return annotated[0];
+    };
+
+    const pickMuxed = (list) => {
+      if (!list.length) return null;
+      const annotated = list.map((f) => ({ f, meta: getFormatAudioMeta(f) }));
+      const isMultiLang = hasLanguageDifferentiation(annotated, preferredLanguage);
+      let bestTier = -Infinity;
+      for (const item of annotated) {
+        item.tier = computeAudioTier(item.meta, { preferredLanguage, videoLanguage, isMultiLang });
+        if (item.tier > bestTier) bestTier = item.tier;
+      }
+      const bestLangPool = annotated.filter((item) => item.tier === bestTier).map((item) => item.f);
+      const picked = pickVideo(bestLangPool);
+      return picked ? { f: picked, meta: getFormatAudioMeta(picked) } : null;
     };
 
     const v = pickVideo(videoOnly);
-    const a = pickAudio(audioOnly);
-    if (v && a) {
+    const aPick = pickAudio(audioOnly);
+    if (v && aPick) {
+      const a = aPick.f;
       return {
         videoUrl: v.url,
         audioUrl: a.url,
+        audioLanguage: aPick.meta.lang || normalizeAudioLangCode(videoLanguage) || "",
         hasAudio: true,
         fps: Number(v.fps) > 0 ? Number(v.fps) : 0,
         headers: v.http_headers || a.http_headers || null,
@@ -275,11 +469,13 @@ export function selectYouTubeStreams(formats, quality = 720) {
       };
     }
 
-    const m = pickVideo(muxed);
-    if (m) {
+    const mPick = pickMuxed(muxed);
+    if (mPick) {
+      const m = mPick.f;
       return {
         videoUrl: m.url,
         audioUrl: null,
+        audioLanguage: mPick.meta.lang || normalizeAudioLangCode(videoLanguage) || "",
         hasAudio: true,
         fps: Number(m.fps) > 0 ? Number(m.fps) : 0,
         headers: m.http_headers || null,
@@ -291,6 +487,7 @@ export function selectYouTubeStreams(formats, quality = 720) {
       return {
         videoUrl: v.url,
         audioUrl: null,
+        audioLanguage: "",
         hasAudio: false,
         fps: Number(v.fps) > 0 ? Number(v.fps) : 0,
         headers: v.http_headers || null,
@@ -344,10 +541,15 @@ function fetchYouTubeRawInfo(id, { forceRefresh = false } = {}) {
       "-J",
       "--no-playlist",
       "--no-warnings",
+      "--extractor-args",
+      "youtube:lang=en",
+      "--add-headers",
+      "Accept-Language:en-US,en;q=0.9",
       `https://www.youtube.com/watch?v=${id}`
     ];
 
     const child = spawn(binary, args, {
+      windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"]
     });
 
@@ -383,7 +585,9 @@ function fetchYouTubeRawInfo(id, { forceRefresh = false } = {}) {
           channelId: parsed.channel_id || "",
           description: parsed.description || "",
           viewCount: Number(parsed.view_count) || 0,
-          uploadDate: parsed.upload_date || ""
+          likeCount: Number(parsed.like_count) || 0,
+          uploadDate: parsed.upload_date || "",
+          language: parsed.language || ""
         };
 
         const formats = Array.isArray(parsed.formats) ? parsed.formats : [];
@@ -404,9 +608,10 @@ function fetchYouTubeRawInfo(id, { forceRefresh = false } = {}) {
   });
 
   inFlightInfo.set(id, promise);
-  promise.finally(() => {
+  const cleanup = () => {
     if (inFlightInfo.get(id) === promise) inFlightInfo.delete(id);
-  });
+  };
+  promise.then(cleanup, cleanup);
   return promise;
 }
 
@@ -424,13 +629,20 @@ export function fetchYouTubeInfo(videoId) {
 
 // Resolves direct video + audio stream URLs for a YouTube video at the requested quality.
 // Reuses cached yt-dlp format data so seeks and quality/speed changes do not re-run yt-dlp.
-export async function resolveYouTubeStreamUrls(videoId, quality = 720, { forceRefresh = false } = {}) {
+export async function resolveYouTubeStreamUrls(
+  videoId,
+  quality = 720,
+  { forceRefresh = false, preferredLanguage = "en" } = {}
+) {
   const id = extractYouTubeVideoId(videoId);
   if (!id) {
     throw new Error("Invalid YouTube video ID for streaming");
   }
   const { info, formats } = await fetchYouTubeRawInfo(id, { forceRefresh });
-  const selected = selectYouTubeStreams(formats, quality);
+  const selected = selectYouTubeStreams(formats, quality, {
+    preferredLanguage,
+    videoLanguage: info.language || null
+  });
   return {
     info,
     duration: info.duration || 0,
@@ -438,7 +650,11 @@ export async function resolveYouTubeStreamUrls(videoId, quality = 720, { forceRe
   };
 }
 
-export function searchYouTube(query, limit = 20) {
+export function searchYouTube(
+  query,
+  limit = 20,
+  { forceRefresh = false, shuffle = false, excludeIds = [], englishOnly = false, rng = Math.random } = {}
+) {
   return new Promise((resolve, reject) => {
     const cleanQuery = String(query || "").trim();
     if (!cleanQuery) {
@@ -446,21 +662,49 @@ export function searchYouTube(query, limit = 20) {
     }
 
     const maxItems = Math.max(1, Math.min(50, Number(limit) || 20));
-    const cacheKey = `${cleanQuery}:${maxItems}`;
-    const cached = searchCache.get(cacheKey);
+    const applyEnglishFilter = Boolean(englishOnly && !hasNonLatinScript(cleanQuery));
+    const langTag = applyEnglishFilter ? "en" : "all";
+    const useFreshPool = Boolean(
+      shuffle || forceRefresh || applyEnglishFilter || (Array.isArray(excludeIds) && excludeIds.length > 0)
+    );
+    const cacheKey = useFreshPool ? `pool:${langTag}:${cleanQuery}` : `${langTag}:${cleanQuery}:${maxItems}`;
+    const cached = !forceRefresh ? searchCache.get(cacheKey) : null;
     if (cached && Date.now() - cached.timestamp < SEARCH_CACHE_TTL_MS) {
+      if (useFreshPool) {
+        const freshItems = reorderVideosForFreshness(cached.data.items, {
+          excludeIds,
+          shuffle: shuffle || excludeIds.length > 0,
+          limit: maxItems,
+          rng
+        });
+        return resolve({ query: cleanQuery, items: freshItems });
+      }
       return resolve(cached.data);
     }
 
     const binary = findYtDlpBinary();
+    const fetchLimit = applyEnglishFilter
+      ? Math.min(60, Math.max(maxItems * 2, 40))
+      : useFreshPool
+        ? Math.min(50, Math.max(maxItems * 2, 32))
+        : maxItems;
     const args = [
-      `ytsearch${maxItems}:${cleanQuery}`,
+      `ytsearch${fetchLimit}:${cleanQuery}`,
       "--flat-playlist",
       "-J",
       "--no-warnings"
     ];
+    if (applyEnglishFilter) {
+      args.push(
+        "--extractor-args",
+        "youtube:lang=en",
+        "--add-headers",
+        "Accept-Language:en-US,en;q=0.9"
+      );
+    }
 
     const child = spawn(binary, args, {
+      windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"]
     });
 
@@ -484,7 +728,7 @@ export function searchYouTube(query, limit = 20) {
         const parsed = JSON.parse(rawJson);
         const entries = Array.isArray(parsed.entries) ? parsed.entries : [];
 
-        const items = entries
+        const rawItems = entries
           .filter((entry) => entry && entry.id)
           .map((entry) => {
             const bestThumb =
@@ -498,12 +742,24 @@ export function searchYouTube(query, limit = 20) {
               duration: Number(entry.duration) || 0,
               thumbnail: bestThumb,
               author: entry.uploader || entry.channel || "YouTube",
-              viewCount: Number(entry.view_count) || 0
+              viewCount: Number(entry.view_count) || 0,
+              ...(entry.language ? { language: entry.language } : {})
             };
           });
 
+        const items = applyEnglishFilter ? filterEnglishVideos(rawItems) : rawItems;
+
         const result = { query: cleanQuery, items };
         searchCache.set(cacheKey, { timestamp: Date.now(), data: result });
+        if (useFreshPool) {
+          const finalItems = reorderVideosForFreshness(items, {
+            excludeIds,
+            shuffle: shuffle || forceRefresh || excludeIds.length > 0,
+            limit: maxItems,
+            rng
+          });
+          return resolve({ query: cleanQuery, items: finalItems });
+        }
         resolve(result);
       } catch (err) {
         reject(new Error(`Failed to parse yt-dlp search JSON: ${err.message}`));
@@ -512,7 +768,381 @@ export function searchYouTube(query, limit = 20) {
   });
 }
 
-export function searchYouTubeShorts(query, limit = 20) {
+const TAILORED_SHORTS_MODIFIERS = [
+  "shorts",
+  "best shorts",
+  "funny shorts",
+  "viral shorts",
+  "new shorts",
+  "clips shorts"
+];
+
+const TAILORED_VIDEO_CREATOR_MODIFIERS = [
+  "",
+  "",
+  "latest",
+  "new video",
+  "best",
+  "explained",
+  "deep dive"
+];
+
+const TAILORED_VIDEO_TOPIC_MODIFIERS = [
+  "",
+  "",
+  "explained",
+  "documentary",
+  "review",
+  "breakdown",
+  "deep dive"
+];
+
+const INTEREST_STOP_WORDS = new Set([
+  "the", "and", "for", "with", "from", "that", "this", "what", "when", "where",
+  "which", "while", "into", "about", "your", "have", "just", "more", "most",
+  "very", "much", "than", "then", "them", "they", "their", "there", "here",
+  "been", "being", "were", "will", "would", "could", "should", "cant", "dont",
+  "doesnt", "didnt", "isnt", "arent", "wasnt", "werent", "wont", "youre",
+  "hes", "shes", "its", "thats", "heres", "how", "why", "who", "are", "was",
+  "can", "you", "not", "all", "but", "out", "our", "his", "her", "she", "him",
+  "one", "two", "new", "best", "full", "official", "video", "videos", "watch",
+  "episode", "part", "live", "stream", "shorts", "short", "clip", "clips",
+  "first", "last", "ever", "real", "true", "made", "make", "making", "made",
+  "thing", "things", "stuff", "good", "great", "amazing", "sweet", "really",
+  "always", "never", "still", "only", "over", "under", "after", "before",
+  "between", "through", "without", "within", "every", "someone", "something",
+  "because", "people", "world", "time", "year", "years", "today", "2023",
+  "2024", "2025", "2026", "youtube", "channel", "subscribe", "bunch", "just",
+  "announced", "complete", "movie", "game", "biggest", "obsessed", "creating",
+  "learns", "message", "origins", "flight", "view", "sunrise", "modern"
+]);
+
+export function shuffleShortsList(items, rng = Math.random) {
+  if (!Array.isArray(items) || items.length <= 1) return Array.isArray(items) ? [...items] : [];
+  const copy = [...items];
+  for (let i = copy.length - 1; i > 0; i--) {
+    const r = Number(rng());
+    const clamped = Number.isFinite(r) ? Math.max(0, Math.min(0.999999, r)) : 0;
+    const j = Math.floor(clamped * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy;
+}
+
+export function reorderVideosForFreshness(
+  items,
+  { excludeIds = [], shuffle = true, limit = 24, rng = Math.random } = {}
+) {
+  const list = Array.isArray(items) ? items : [];
+  const excludeSet = new Set(
+    (Array.isArray(excludeIds) ? excludeIds : [])
+      .map((id) => String(id || "").trim())
+      .filter(Boolean)
+  );
+
+  const unseen = [];
+  const seen = [];
+  for (const item of list) {
+    if (excludeSet.has(item.id)) seen.push(item);
+    else unseen.push(item);
+  }
+
+  const orderedUnseen = shuffle ? shuffleShortsList(unseen, rng) : unseen;
+  const orderedSeen = shuffle ? shuffleShortsList(seen, rng) : seen;
+  return [...orderedUnseen, ...orderedSeen].slice(0, Math.max(1, Number(limit) || 24));
+}
+
+export function reorderShortsForFreshness(
+  items,
+  { excludeIds = [], shuffle = false, limit = 24, rng = Math.random } = {}
+) {
+  return reorderVideosForFreshness(items, { excludeIds, shuffle, limit, rng });
+}
+
+function cleanTitleForTopicExtraction(title) {
+  return String(title || "")
+    .replace(/https?:\/\/\S+/gi, " ")
+    .replace(/#[a-zA-Z0-9_]+/g, " ")
+    .replace(/[()[\]{}"""'’`!?,.;~*]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function looksLikeUrlOrId(text) {
+  const s = String(text || "").trim().toLowerCase();
+  if (!s) return true;
+  return (
+    s.includes("youtube.com") ||
+    s.includes("youtu.be") ||
+    s.startsWith("http://") ||
+    s.startsWith("https://") ||
+    s.startsWith("yt:") ||
+    YOUTUBE_ID_REGEX.test(s)
+  );
+}
+
+// Extract ranked creators and topics from watch history, liked videos, and recent searches.
+export function extractInterestSignals(
+  historyItems = [],
+  {
+    recentSearches = [],
+    likedTitles = [],
+    likedCreators = [],
+    maxCreators = 10,
+    maxTopics = 8
+  } = {}
+) {
+  const skipAuthors = new Set(["youtube", "youtube channel", "unknown", "untitled", ""]);
+  const creatorScores = new Map();
+  const topicScores = new Map();
+
+  const addCreator = (rawName, weight) => {
+    const clean = String(rawName || "").trim();
+    const key = clean.toLowerCase();
+    if (!clean || clean.length < 2 || skipAuthors.has(key)) return;
+    const prev = creatorScores.get(key) || { name: clean, score: 0 };
+    prev.score += weight;
+    creatorScores.set(key, prev);
+  };
+
+  const addTopic = (rawTopic, weight) => {
+    const clean = String(rawTopic || "").replace(/\s+/g, " ").trim();
+    const key = clean.toLowerCase();
+    if (!clean || clean.length < 3 || clean.length > 48 || looksLikeUrlOrId(clean)) return;
+    if (INTEREST_STOP_WORDS.has(key)) return;
+    const prev = topicScores.get(key) || { name: clean, score: 0 };
+    // Keep nicer casing when longer/mixed-case version arrives
+    if (clean !== clean.toLowerCase() && prev.name === prev.name.toLowerCase()) {
+      prev.name = clean;
+    }
+    prev.score += weight;
+    topicScores.set(key, prev);
+  };
+
+  const extractTitleTopics = (rawTitle, baseWeight) => {
+    const raw = String(rawTitle || "").trim();
+    if (!raw) return;
+
+    // 1. Named segments after separators like "| Ghost in the Shell" or "— DeepSeek"
+    const parts = raw.split(/\s*[|—–]\s*/).map((p) => cleanTitleForTopicExtraction(p)).filter(Boolean);
+    if (parts.length > 1) {
+      for (const segment of parts.slice(1)) {
+        const words = segment.split(" ").filter(Boolean);
+        if (words.length >= 1 && words.length <= 5) {
+          const meaningful = words.filter((w) => !INTEREST_STOP_WORDS.has(w.toLowerCase()) && w.length >= 2);
+          if (meaningful.length >= 1) {
+            addTopic(segment, baseWeight * 1.8);
+          }
+        }
+      }
+    }
+
+    // 2. Proper-noun / product phrases (consecutive capitalized or alphanumeric tokens like "DJI Mini 5 Pro", "Resident Evil")
+    const cleaned = cleanTitleForTopicExtraction(raw);
+    const tokens = cleaned.split(" ").filter(Boolean);
+    let phrase = [];
+    const flushPhrase = () => {
+      if (phrase.length >= 2 && phrase.length <= 4) {
+        const joined = phrase.join(" ");
+        const meaningful = phrase.filter((w) => !INTEREST_STOP_WORDS.has(w.toLowerCase()));
+        if (meaningful.length >= 2 || (meaningful.length === 1 && phrase.some((w) => /\d/.test(w)))) {
+          addTopic(joined, baseWeight * 1.4);
+        }
+      }
+      phrase = [];
+    };
+
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      const lower = tok.toLowerCase();
+      const isProperOrModel =
+        (i > 0 && /^[A-Z][a-zA-Z0-9+.-]*$/.test(tok)) ||
+        /^[A-Z0-9]{2,}$/.test(tok) ||
+        (/^\d+$/.test(tok) && phrase.length > 0);
+      if (isProperOrModel && !INTEREST_STOP_WORDS.has(lower)) {
+        phrase.push(tok);
+      } else {
+        flushPhrase();
+      }
+    }
+    flushPhrase();
+
+    // 3. Individual meaningful keywords (helps detect repeated subjects across titles like "Hitman", "DeepSeek", "drone")
+    const seenInTitle = new Set();
+    for (const tok of tokens) {
+      const lower = tok.toLowerCase();
+      if (lower.length < 3 || INTEREST_STOP_WORDS.has(lower) || seenInTitle.has(lower)) continue;
+      if (/^\d+$/.test(lower)) continue;
+      seenInTitle.add(lower);
+      addTopic(tok, baseWeight * 0.7);
+    }
+  };
+
+  // Explicit user recent searches carry strong interest intent
+  (Array.isArray(recentSearches) ? recentSearches : []).slice(0, 12).forEach((term, idx) => {
+    const clean = String(term || "").trim();
+    if (!clean || looksLikeUrlOrId(clean)) return;
+    addTopic(clean, Math.max(8, 22 - idx * 1.5));
+  });
+
+  // Watch history: recency-weighted creators + title topics
+  (Array.isArray(historyItems) ? historyItems : []).slice(0, 80).forEach((item, idx) => {
+    const recencyWeight = Math.max(2, 26 - idx * 0.35);
+    addCreator(item?.author, recencyWeight);
+    extractTitleTopics(item?.title, Math.max(1.5, 10 - idx * 0.15));
+  });
+
+  // Liked videos: creators + title topics
+  (Array.isArray(likedCreators) ? likedCreators : []).slice(0, 20).forEach((creator, idx) => {
+    addCreator(creator, Math.max(4, 16 - idx * 0.5));
+  });
+  (Array.isArray(likedTitles) ? likedTitles : []).slice(0, 30).forEach((title, idx) => {
+    extractTitleTopics(title, Math.max(1.5, 8 - idx * 0.2));
+  });
+
+  const creators = Array.from(creatorScores.values())
+    .sort((a, b) => b.score - a.score)
+    .slice(0, maxCreators)
+    .map((entry) => entry.name);
+
+  // Filter out single-word topics that are already substrings of a stronger multi-word topic or creator name
+  const creatorLowerSet = new Set(creators.map((c) => c.toLowerCase()));
+  const rankedTopics = Array.from(topicScores.values()).sort((a, b) => b.score - a.score);
+  const topics = [];
+  for (const entry of rankedTopics) {
+    if (topics.length >= maxTopics) break;
+    const lower = entry.name.toLowerCase();
+    if (creatorLowerSet.has(lower)) continue;
+    const alreadyCovered = topics.some((existing) => {
+      const exLower = existing.toLowerCase();
+      return exLower === lower || exLower.includes(lower) || lower.includes(exLower);
+    });
+    if (alreadyCovered) continue;
+    topics.push(entry.name);
+  }
+
+  return { creators, topics };
+}
+
+export function buildTailoredVideoQueries({
+  seedCreators = [],
+  seedTopics = [],
+  recentSearches = [],
+  maxQueries = 4,
+  vary = true,
+  rng = Math.random
+} = {}) {
+  const dedupeList = (list) => {
+    const out = [];
+    const seen = new Set();
+    for (const raw of Array.isArray(list) ? list : []) {
+      const clean = String(raw || "").trim();
+      const key = clean.toLowerCase();
+      if (!clean || seen.has(key) || looksLikeUrlOrId(clean)) continue;
+      seen.add(key);
+      out.push(clean);
+    }
+    return out;
+  };
+
+  const creators = vary ? shuffleShortsList(dedupeList(seedCreators), rng) : dedupeList(seedCreators);
+  const searches = vary ? shuffleShortsList(dedupeList(recentSearches), rng) : dedupeList(recentSearches);
+  const topics = vary ? shuffleShortsList(dedupeList(seedTopics), rng) : dedupeList(seedTopics);
+
+  const pickModifier = (modifiers) => {
+    if (!vary) return "";
+    const r = Number(rng());
+    const idx = Math.floor(
+      (Number.isFinite(r) ? Math.max(0, Math.min(0.999999, r)) : 0) * modifiers.length
+    );
+    return modifiers[idx] || "";
+  };
+
+  const results = [];
+  const usedQueries = new Set();
+  const pushQuery = (query, kind, seed) => {
+    const clean = String(query || "").replace(/\s+/g, " ").trim();
+    const key = clean.toLowerCase();
+    if (!clean || usedQueries.has(key) || results.length >= maxQueries) return;
+    usedQueries.add(key);
+    results.push({ query: clean, kind, seed });
+  };
+
+  const target = Math.max(1, Number(maxQueries) || 4);
+  let ci = 0;
+  let ti = 0;
+  let si = 0;
+
+  while (results.length < target && (ci < creators.length || ti < topics.length || si < searches.length)) {
+    if (ci < creators.length && results.length < target) {
+      const creator = creators[ci++];
+      const mod = pickModifier(TAILORED_VIDEO_CREATOR_MODIFIERS);
+      pushQuery(mod ? `${creator} ${mod}` : creator, "creator", creator);
+    }
+    if (ti < topics.length && results.length < target) {
+      const topic = topics[ti++];
+      const mod = topic.split(" ").length >= 3 ? "" : pickModifier(TAILORED_VIDEO_TOPIC_MODIFIERS);
+      pushQuery(mod ? `${topic} ${mod}` : topic, "topic", topic);
+    }
+    if (si < searches.length && results.length < target) {
+      const term = searches[si++];
+      pushQuery(term, "search", term);
+    }
+  }
+
+  return results;
+}
+
+export function buildTailoredCreatorQueries(
+  seedCreators,
+  { maxQueries = 2, vary = false, rng = Math.random } = {}
+) {
+  const unique = [];
+  const seen = new Set();
+  for (const creator of Array.isArray(seedCreators) ? seedCreators : []) {
+    const clean = String(creator || "").trim();
+    const key = clean.toLowerCase();
+    if (!clean || seen.has(key)) continue;
+    seen.add(key);
+    unique.push(clean);
+  }
+  if (unique.length === 0) return [];
+
+  const pool = vary ? shuffleShortsList(unique, rng) : unique;
+  const picked = pool.slice(0, Math.max(1, Number(maxQueries) || 2));
+
+  return picked.map((creator) => {
+    if (!vary) return `${creator} shorts`;
+    const r = Number(rng());
+    const idx = Math.floor(
+      (Number.isFinite(r) ? Math.max(0, Math.min(0.999999, r)) : 0) *
+      TAILORED_SHORTS_MODIFIERS.length
+    );
+    return `${creator} ${TAILORED_SHORTS_MODIFIERS[idx]}`;
+  });
+}
+
+function parseExcludeIdsParam(raw) {
+  return String(raw || "")
+    .split(",")
+    .map((s) => extractYouTubeVideoId(s.trim()))
+    .filter(Boolean)
+    .slice(0, 80);
+}
+
+function parseClientTopicsParam(raw) {
+  return String(raw || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 2 && s.length <= 64 && !looksLikeUrlOrId(s))
+    .slice(0, 12);
+}
+
+export function searchYouTubeShorts(
+  query,
+  limit = 20,
+  { forceRefresh = false, shuffle = false, excludeIds = [], englishOnly = false, rng = Math.random } = {}
+) {
   return new Promise((resolve, reject) => {
     const rawQuery = String(query || "").trim();
     if (!rawQuery) {
@@ -524,22 +1154,41 @@ export function searchYouTubeShorts(query, limit = 20) {
       : `shorts ${rawQuery}`;
 
     const maxItems = Math.max(1, Math.min(50, Number(limit) || 20));
-    const cacheKey = `shorts:${cleanQuery}:${maxItems}`;
-    const cached = searchCache.get(cacheKey);
+    const applyEnglishFilter = Boolean(englishOnly && !hasNonLatinScript(rawQuery));
+    const langTag = applyEnglishFilter ? "en" : "all";
+    const cacheKey = `shorts:${langTag}:${cleanQuery}`;
+    const cached = !forceRefresh ? searchCache.get(cacheKey) : null;
     if (cached && Date.now() - cached.timestamp < SEARCH_CACHE_TTL_MS) {
-      return resolve(cached.data);
+      const freshItems = reorderShortsForFreshness(cached.data.items, {
+        excludeIds,
+        shuffle: shuffle || excludeIds.length > 0,
+        limit: maxItems,
+        rng
+      });
+      return resolve({ query: rawQuery, items: freshItems });
     }
 
     const binary = findYtDlpBinary();
-    const fetchLimit = Math.min(60, maxItems * 2);
+    const fetchLimit = applyEnglishFilter
+      ? Math.min(60, Math.max(maxItems * 2, 50))
+      : Math.min(60, Math.max(maxItems * 2, 48));
     const args = [
       `ytsearch${fetchLimit}:${cleanQuery}`,
       "--flat-playlist",
       "-J",
       "--no-warnings"
     ];
+    if (applyEnglishFilter) {
+      args.push(
+        "--extractor-args",
+        "youtube:lang=en",
+        "--add-headers",
+        "Accept-Language:en-US,en;q=0.9"
+      );
+    }
 
     const child = spawn(binary, args, {
+      windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"]
     });
 
@@ -563,13 +1212,12 @@ export function searchYouTubeShorts(query, limit = 20) {
         const parsed = JSON.parse(rawJson);
         const entries = Array.isArray(parsed.entries) ? parsed.entries : [];
 
-        const items = entries
+        const rawShortItems = entries
           .filter((entry) => {
             if (!entry || !entry.id) return false;
             const dur = Number(entry.duration);
             return !Number.isFinite(dur) || dur <= 90;
           })
-          .slice(0, maxItems)
           .map((entry) => {
             // Prefer a medium-sized thumbnail (~320-480px) so Shorts grid cards decode smoothly
             let bestThumb = entry.thumbnail || `https://i.ytimg.com/vi/${entry.id}/hqdefault.jpg`;
@@ -590,13 +1238,22 @@ export function searchYouTubeShorts(query, limit = 20) {
               thumbnail: bestThumb,
               author: entry.uploader || entry.channel || "YouTube",
               viewCount: Number(entry.view_count) || 0,
+              ...(entry.language ? { language: entry.language } : {}),
               isShort: true
             };
           });
 
-        const result = { query: rawQuery, items };
-        searchCache.set(cacheKey, { timestamp: Date.now(), data: result });
-        resolve(result);
+        const allItems = applyEnglishFilter ? filterEnglishVideos(rawShortItems) : rawShortItems;
+
+        // Cache the full candidate pool so subsequent refreshes/shuffles can draw unseen items
+        searchCache.set(cacheKey, { timestamp: Date.now(), data: { query: rawQuery, items: allItems } });
+        const finalItems = reorderShortsForFreshness(allItems, {
+          excludeIds,
+          shuffle: shuffle || forceRefresh || excludeIds.length > 0,
+          limit: maxItems,
+          rng
+        });
+        resolve({ query: rawQuery, items: finalItems });
       } catch (err) {
         reject(new Error(`Failed to parse yt-dlp shorts search JSON: ${err.message}`));
       }
@@ -630,6 +1287,7 @@ export function fetchYouTubePlaylist(playlistInput, limit = 50) {
     ];
 
     const child = spawn(binary, args, {
+      windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"]
     });
 
@@ -705,19 +1363,36 @@ export function fetchYouTubePlaylist(playlistInput, limit = 50) {
   });
 }
 
+export function buildYouTubeFormatSelector(quality = 720, preferredLanguage = "en") {
+  const qual = Math.max(144, Number(quality) || 720);
+  const langBase = baseAudioLang(preferredLanguage);
+  if (langBase) {
+    return (
+      `bv*[height<=${qual}]+ba[language^=${langBase}][format_note!*=?descriptive]/` +
+      `bv*[height<=${qual}]+ba/` +
+      `b[height<=${qual}][language^=${langBase}][format_note!*=?descriptive]/` +
+      `b[height<=${qual}]/best`
+    );
+  }
+  return `bv*[height<=${qual}]+ba/b[height<=${qual}]/best`;
+}
+
 // Spawns a yt-dlp process that emits a muxed MKV stream on stdout
-export function spawnYouTubeStream({ videoId, seek = 0, quality = 720 }) {
+export function spawnYouTubeStream({ videoId, seek = 0, quality = 720, preferredLanguage = "en" }) {
   const id = extractYouTubeVideoId(videoId);
   if (!id) {
     throw new Error("Invalid YouTube video ID for streaming");
   }
 
-  const qual = Number(quality) || 720;
   const binary = findYtDlpBinary();
 
   const args = [
     "-f",
-    `bv*[height<=${qual}]+ba/b[height<=${qual}]/best`,
+    buildYouTubeFormatSelector(quality, preferredLanguage),
+    "--extractor-args",
+    "youtube:lang=en",
+    "--add-headers",
+    "Accept-Language:en-US,en;q=0.9",
     "--remux-video",
     "mkv",
     "-o",
@@ -732,6 +1407,7 @@ export function spawnYouTubeStream({ videoId, seek = 0, quality = 720 }) {
   args.push(`https://www.youtube.com/watch?v=${id}`);
 
   return spawn(binary, args, {
+    windowsHide: true,
     stdio: ["ignore", "pipe", "ignore"]
   });
 }
@@ -777,12 +1453,32 @@ export function prefetchYouTubeStreams(videoIds, quality = 480) {
   return validIds;
 }
 
+export function fetchYouTubeComments(videoId, { sort = "top", limit = 20, forceRefresh = false } = {}) {
+  const id = extractYouTubeVideoId(videoId);
+  if (!id) {
+    return Promise.reject(new Error("Invalid YouTube video ID"));
+  }
+  return fetchYouTubeCommentsViaYtDlp(id, {
+    binary: findYtDlpBinary(),
+    sort,
+    limit,
+    forceRefresh
+  });
+}
+
 const MAX_HISTORY_BODY_BYTES = 16 * 1024 * 1024; // 16 MB for Takeout JSON/HTML imports
 
 export function createYouTubeHandler({
   authStore,
   historyStore,
-  fetchHistoryViaYtDlp = fetchYouTubeWatchHistoryViaYtDlp
+  fetchHistoryViaYtDlp = fetchYouTubeWatchHistoryViaYtDlp,
+  fetchComments = fetchYouTubeComments,
+  searchVideos = searchYouTube,
+  searchShorts = searchYouTubeShorts,
+  fetchHomeFeed = fetchUserHomeFeed,
+  fetchShortsFeed = fetchUserShortsFeed,
+  fetchSubscriptionsFeed = fetchUserSubscriptionsFeed,
+  fetchLikedVideos = fetchUserLikedVideos
 } = {}) {
   return async function handleYouTubeRequest(req, res, next) {
     const url = req.url || "";
@@ -954,16 +1650,46 @@ export function createYouTubeHandler({
       return true;
     }
 
+    if (pathname === "/api/youtube/comments") {
+      const target = params.get("v") || params.get("id") || params.get("url") || "";
+      const videoId = extractYouTubeVideoId(target);
+      if (!videoId) {
+        sendJSON(res, 400, { error: "Missing or invalid YouTube video ID or URL" });
+        return true;
+      }
+
+      const sort = normalizeCommentSort(params.get("sort"));
+      const limit = clampCommentLimit(params.get("limit"), 20);
+      const forceRefresh = params.get("refresh") === "1" || params.get("refresh") === "true";
+
+      try {
+        const result = await fetchComments(videoId, { sort, limit, forceRefresh });
+        sendJSON(res, 200, result);
+      } catch (err) {
+        sendJSON(res, 502, { error: err.message || "Failed to fetch YouTube comments" });
+      }
+      return true;
+    }
+
     if (pathname === "/api/youtube/search") {
       const q = params.get("q") || "";
       const limit = params.get("limit") || "20";
+      const forceRefresh = params.get("refresh") === "1" || params.get("refresh") === "true";
+      const shuffle = params.get("shuffle") === "1" || params.get("shuffle") === "true";
+      const excludeIds = parseExcludeIdsParam(params.get("exclude"));
+      const englishOnly = parseEnglishOnlyParam(params);
       if (!q.trim()) {
         sendJSON(res, 200, { query: "", items: [] });
         return true;
       }
 
       try {
-        const result = await searchYouTube(q, limit);
+        const result = await searchVideos(q, limit, {
+          forceRefresh,
+          shuffle,
+          excludeIds,
+          englishOnly
+        });
         sendJSON(res, 200, result);
       } catch (err) {
         sendJSON(res, 502, { error: err.message || "Failed to search YouTube" });
@@ -971,16 +1697,226 @@ export function createYouTubeHandler({
       return true;
     }
 
+    if (pathname === "/api/youtube/tailored") {
+      const limit = Math.max(8, Math.min(48, Number(params.get("limit")) || 24));
+      const forceRefresh = params.get("refresh") === "1" || params.get("refresh") === "true";
+      const shuffleParam = params.get("shuffle");
+      const shuffle = shuffleParam === "0" || shuffleParam === "false" ? false : true;
+      const excludeIds = parseExcludeIdsParam(params.get("exclude"));
+      const rawClientTopics = parseClientTopicsParam(params.get("topics"));
+      const englishOnly = parseEnglishOnlyParam(params);
+      const clientTopics = englishOnly
+        ? rawClientTopics.filter((t) => isLikelyEnglishText(t))
+        : rawClientTopics;
+      const excludeSet = new Set(excludeIds);
+
+      const userId = authStore?.getUserIdFromRequest(req) || null;
+      const profileId = userId || "default";
+      const sources = [];
+      const seen = new Set();
+      const subscriptionItems = [];
+      const discoveryBuckets = [];
+      let seedCreators = [];
+      let likedCreators = [];
+      let likedTitles = [];
+      let authenticated = false;
+
+      // 1. Authenticated Google user: fetch randomized subscription uploads + liked signals
+      if (authStore && userId) {
+        const accessToken = await getValidAccessToken(authStore, userId);
+        if (accessToken) {
+          authenticated = true;
+          try {
+            const oauthFeed = await fetchHomeFeed(accessToken, {
+              userId,
+              limit: Math.max(limit, 36),
+              forceRefresh,
+              shuffle,
+              excludeIds,
+              englishOnly
+            });
+            if (Array.isArray(oauthFeed?.items) && oauthFeed.items.length > 0) {
+              sources.push("subscriptions");
+              for (const item of oauthFeed.items) {
+                if (item?.id && !seen.has(item.id)) {
+                  seen.add(item.id);
+                  subscriptionItems.push({
+                    ...item,
+                    feedSource: item.feedSource || "subscription"
+                  });
+                }
+              }
+            }
+            if (oauthFeed?.likedCount > 0 || (Array.isArray(oauthFeed?.likedCreators) && oauthFeed.likedCreators.length > 0)) {
+              sources.push("liked");
+            }
+            if (Array.isArray(oauthFeed?.seedCreators)) {
+              seedCreators.push(...oauthFeed.seedCreators);
+            }
+            if (Array.isArray(oauthFeed?.likedCreators)) {
+              likedCreators = oauthFeed.likedCreators;
+            }
+            if (Array.isArray(oauthFeed?.likedTitles)) {
+              likedTitles = oauthFeed.likedTitles;
+            }
+          } catch {
+            // Fall through to history & search-based tailoring if YouTube API quota/token fails
+          }
+        }
+      }
+
+      // 2. Watch history + client topics (recent searches / saved video creators)
+      const historyData = historyStore ? historyStore.get(profileId) : null;
+      const historyItems = Array.isArray(historyData?.items) ? historyData.items : [];
+      const historyIds = new Set(historyItems.slice(0, 40).map((it) => it.id));
+      const historyForSignals = englishOnly
+        ? historyItems.filter((it) => isLikelyEnglishText(it?.title) && isLikelyEnglishText(it?.author))
+        : historyItems;
+
+      const signals = extractInterestSignals(historyForSignals, {
+        recentSearches: clientTopics,
+        likedTitles,
+        likedCreators,
+        maxCreators: 12,
+        maxTopics: 10
+      });
+
+      if (historyForSignals.length > 0 && (signals.creators.length > 0 || signals.topics.length > 0)) {
+        sources.push("history");
+      }
+      if (clientTopics.length > 0) {
+        sources.push("searches");
+      }
+
+      // Merge creators while keeping deduplication case-insensitive
+      for (const creator of signals.creators) {
+        if (!seedCreators.some((c) => c.toLowerCase() === creator.toLowerCase())) {
+          seedCreators.push(creator);
+        }
+      }
+      if (englishOnly) {
+        seedCreators = seedCreators.filter((c) => isLikelyEnglishText(c));
+      }
+      const seedTopics = englishOnly
+        ? signals.topics.filter((t) => isLikelyEnglishText(t))
+        : signals.topics;
+
+      // 3. Run tailored discovery searches blending user creators, history topics, and recent searches
+      const tailoredQueries = buildTailoredVideoQueries({
+        seedCreators,
+        seedTopics,
+        recentSearches: clientTopics,
+        maxQueries: subscriptionItems.length >= 12 ? 2 : 3,
+        vary: true
+      });
+
+      if (tailoredQueries.length > 0) {
+        const searchResults = await Promise.allSettled(
+          tailoredQueries.map((entry) =>
+            searchVideos(entry.query, 14, {
+              forceRefresh,
+              shuffle: true,
+              excludeIds,
+              englishOnly
+            }).then((resData) => ({ entry, items: Array.isArray(resData?.items) ? resData.items : [] }))
+          )
+        );
+
+        for (const r of searchResults) {
+          if (r.status !== "fulfilled" || !Array.isArray(r.value?.items)) continue;
+          const { entry, items } = r.value;
+          const feedSource =
+            entry.kind === "creator"
+              ? "tailored-creator"
+              : entry.kind === "search"
+                ? "tailored-search"
+                : "tailored-topic";
+
+          // Prefer regular non-Short videos when available for the main YouTube home page
+          const regular = items.filter((it) => {
+            const dur = Number(it.duration) || 0;
+            const t = String(it.title || "").toLowerCase();
+            return !(dur > 0 && dur <= 60) && !t.includes("#short");
+          });
+          const picked = regular.length >= 4 ? regular : items;
+          discoveryBuckets.push(
+            picked.map((it) => ({
+              ...it,
+              feedSource
+            }))
+          );
+        }
+      }
+
+      // 4. Interleave randomized subscription uploads & tailored discovery results for balanced variety
+      const combined = [];
+      const combinedSeen = new Set();
+      const pushCombined = (item) => {
+        if (!item?.id || combinedSeen.has(item.id)) return;
+        combinedSeen.add(item.id);
+        combined.push(item);
+      };
+
+      const orderedSubs = shuffle ? shuffleShortsList(subscriptionItems) : subscriptionItems;
+      const allBuckets = [];
+      if (orderedSubs.length > 0) allBuckets.push(orderedSubs);
+      for (const bucket of discoveryBuckets) {
+        if (bucket.length > 0) allBuckets.push(bucket);
+      }
+
+      const maxLen = allBuckets.reduce((m, b) => Math.max(m, b.length), 0);
+      const targetPool = Math.max(limit * 2, limit + excludeIds.length);
+      for (let i = 0; i < maxLen && combined.length < targetPool; i++) {
+        for (const bucket of allBuckets) {
+          if (bucket[i] && combined.length < targetPool) {
+            pushCombined(bucket[i]);
+          }
+        }
+      }
+
+      // Deprioritize both session-seen videos AND very recently watched videos so the home page stays fresh
+      const combinedExclude = Array.from(new Set([...excludeSet, ...historyIds]));
+      const languageFiltered = englishOnly ? filterEnglishVideos(combined) : combined;
+      const finalItems = reorderVideosForFreshness(languageFiltered, {
+        excludeIds: combinedExclude,
+        shuffle,
+        limit
+      });
+
+      const rotatedCreators = shuffle ? shuffleShortsList(seedCreators) : seedCreators;
+      const rotatedTopics = shuffle ? shuffleShortsList(seedTopics) : seedTopics;
+
+      sendJSON(res, 200, {
+        items: finalItems,
+        tailored: finalItems.length > 0,
+        authenticated,
+        englishOnly,
+        sources: Array.from(new Set(sources)),
+        seedCreators: rotatedCreators.slice(0, 8),
+        seedTopics: rotatedTopics.slice(0, 8)
+      });
+      return true;
+    }
+
     if (pathname === "/api/youtube/shorts") {
       const q = params.get("q") || "";
       const limit = params.get("limit") || "20";
+      const forceRefresh = params.get("refresh") === "1" || params.get("refresh") === "true";
+      const shuffle = params.get("shuffle") === "1" || params.get("shuffle") === "true";
+      const excludeIds = parseExcludeIdsParam(params.get("exclude"));
+      const englishOnly = parseEnglishOnlyParam(params);
       if (!q.trim()) {
         sendJSON(res, 200, { query: "", items: [] });
         return true;
       }
 
       try {
-        const result = await searchYouTubeShorts(q, limit);
+        const result = await searchShorts(q, limit, {
+          forceRefresh,
+          shuffle,
+          excludeIds,
+          englishOnly
+        });
         sendJSON(res, 200, result);
       } catch (err) {
         sendJSON(res, 502, { error: err.message || "Failed to search YouTube Shorts" });
@@ -1013,8 +1949,19 @@ export function createYouTubeHandler({
         return true;
       }
 
+      const forceRefresh = params.get("refresh") === "1" || params.get("refresh") === "true";
+      const shuffle = params.get("shuffle") === "1" || params.get("shuffle") === "true";
+      const excludeIds = parseExcludeIdsParam(params.get("exclude"));
+      const englishOnly = parseEnglishOnlyParam(params);
+
       try {
-        const feed = await fetchUserSubscriptionsFeed(accessToken, { userId });
+        const feed = await fetchSubscriptionsFeed(accessToken, {
+          userId,
+          forceRefresh,
+          shuffle,
+          excludeIds,
+          englishOnly
+        });
         sendJSON(res, 200, feed);
       } catch (err) {
         sendJSON(res, 502, { error: err.message || "Failed to fetch YouTube feed" });
@@ -1046,8 +1993,19 @@ export function createYouTubeHandler({
         return true;
       }
 
+      const forceRefresh = params.get("refresh") === "1" || params.get("refresh") === "true";
+      const shuffle = params.get("shuffle") === "1" || params.get("shuffle") === "true";
+      const excludeIds = parseExcludeIdsParam(params.get("exclude"));
+      const englishOnly = parseEnglishOnlyParam(params);
+
       try {
-        const liked = await fetchUserLikedVideos(accessToken, { userId });
+        const liked = await fetchLikedVideos(accessToken, {
+          userId,
+          forceRefresh,
+          shuffle,
+          excludeIds,
+          englishOnly
+        });
         sendJSON(res, 200, liked);
       } catch (err) {
         sendJSON(res, 502, { error: err.message || "Failed to fetch liked videos" });
@@ -1149,6 +2107,10 @@ export function createYouTubeHandler({
 
     if (pathname === "/api/youtube/shorts/tailored") {
       const limit = Math.max(6, Math.min(40, Number(params.get("limit")) || 24));
+      const forceRefresh = params.get("refresh") === "1" || params.get("refresh") === "true";
+      const excludeIds = parseExcludeIdsParam(params.get("exclude"));
+      const englishOnly = parseEnglishOnlyParam(params);
+      const excludeSet = new Set(excludeIds);
       const userId = authStore?.getUserIdFromRequest(req) || null;
       const profileId = userId || "default";
       const sources = [];
@@ -1173,7 +2135,14 @@ export function createYouTubeHandler({
         if (accessToken) {
           authenticated = true;
           try {
-            const oauthFeed = await fetchUserShortsFeed(accessToken, { userId, limit });
+            const oauthFeed = await fetchShortsFeed(accessToken, {
+              userId,
+              limit: Math.max(limit, 36),
+              forceRefresh,
+              shuffle: forceRefresh || excludeIds.length > 0,
+              excludeIds,
+              englishOnly
+            });
             if (Array.isArray(oauthFeed?.items) && oauthFeed.items.length > 0) {
               sources.push("subscriptions");
               for (const item of oauthFeed.items) {
@@ -1192,7 +2161,10 @@ export function createYouTubeHandler({
       // 2. YouTube watch history (live-synced / Takeout / TylerTube watches)
       const historyData = historyStore ? historyStore.get(profileId) : null;
       const historyItems = Array.isArray(historyData?.items) ? historyData.items : [];
-      const historyCreators = extractHistorySeedCreators(historyItems, 4);
+      const historyForSignals = englishOnly
+        ? historyItems.filter((it) => isLikelyEnglishText(it?.title) && isLikelyEnglishText(it?.author))
+        : historyItems;
+      const historyCreators = extractHistorySeedCreators(historyForSignals, 8);
       if (historyCreators.length > 0) {
         sources.push("history");
         for (const creator of historyCreators) {
@@ -1201,12 +2173,29 @@ export function createYouTubeHandler({
           }
         }
       }
+      if (englishOnly) {
+        seedCreators = seedCreators.filter((c) => isLikelyEnglishText(c));
+      }
 
-      // 3. Supplement with creator-tailored Shorts searches when needed (e.g. non-OAuth or sparse UUSH)
-      if (combined.length < Math.min(14, limit) && seedCreators.length > 0) {
-        const searchSeeds = seedCreators.slice(0, 2);
+      // 3. Supplement with creator-tailored Shorts searches (rotating creators & modifiers on refresh)
+      const unseenSoFar = combined.filter((item) => !excludeSet.has(item.id)).length;
+      const needsMoreVariety =
+        forceRefresh || unseenSoFar < Math.min(16, limit) || combined.length < Math.min(14, limit);
+
+      if (needsMoreVariety && seedCreators.length > 0) {
+        const creatorQueries = buildTailoredCreatorQueries(seedCreators, {
+          maxQueries: forceRefresh ? 3 : 2,
+          vary: forceRefresh || excludeIds.length > 0
+        });
         const searchResults = await Promise.allSettled(
-          searchSeeds.map((creator) => searchYouTubeShorts(`${creator} shorts`, 12))
+          creatorQueries.map((q) =>
+            searchShorts(q, 14, {
+              forceRefresh,
+              shuffle: true,
+              excludeIds,
+              englishOnly
+            })
+          )
         );
         const buckets = searchResults
           .filter((r) => r.status === "fulfilled" && Array.isArray(r.value?.items))
@@ -1214,9 +2203,10 @@ export function createYouTubeHandler({
 
         // Interleave results across seed creators for variety
         const maxLen = buckets.reduce((m, b) => Math.max(m, b.length), 0);
-        for (let i = 0; i < maxLen && combined.length < limit; i++) {
+        const targetPool = limit + excludeIds.length;
+        for (let i = 0; i < maxLen && combined.length < targetPool; i++) {
           for (const bucket of buckets) {
-            if (bucket[i] && combined.length < limit) {
+            if (bucket[i] && combined.length < targetPool) {
               pushUnique(bucket[i], "tailored-creator");
             }
           }
@@ -1224,8 +2214,8 @@ export function createYouTubeHandler({
       }
 
       // Also include any short videos from history if we still have room
-      if (combined.length < limit && historyItems.length > 0) {
-        for (const item of historyItems) {
+      if (combined.length < limit && historyForSignals.length > 0) {
+        for (const item of historyForSignals) {
           if (combined.length >= limit) break;
           const dur = Number(item.duration) || 0;
           const titleLower = String(item.title || "").toLowerCase();
@@ -1235,10 +2225,18 @@ export function createYouTubeHandler({
         }
       }
 
+      const languageFiltered = englishOnly ? filterEnglishVideos(combined) : combined;
+      const finalItems = reorderShortsForFreshness(languageFiltered, {
+        excludeIds,
+        shuffle: forceRefresh || excludeIds.length > 0,
+        limit
+      });
+
       sendJSON(res, 200, {
-        items: combined.slice(0, limit),
-        tailored: combined.length > 0,
+        items: finalItems,
+        tailored: finalItems.length > 0,
         authenticated,
+        englishOnly,
         sources: Array.from(new Set(sources)),
         seedCreators: seedCreators.slice(0, 6)
       });
@@ -1269,8 +2267,20 @@ export function createYouTubeHandler({
         return true;
       }
 
+      const forceRefresh = params.get("refresh") === "1" || params.get("refresh") === "true";
+      const excludeIds = parseExcludeIdsParam(params.get("exclude"));
+      const englishOnly = parseEnglishOnlyParam(params);
+      const limit = Math.max(6, Math.min(40, Number(params.get("limit")) || 30));
+
       try {
-        const shortsFeed = await fetchUserShortsFeed(accessToken, { userId });
+        const shortsFeed = await fetchShortsFeed(accessToken, {
+          userId,
+          limit,
+          forceRefresh,
+          shuffle: forceRefresh || excludeIds.length > 0,
+          excludeIds,
+          englishOnly
+        });
         sendJSON(res, 200, shortsFeed);
       } catch (err) {
         sendJSON(res, 502, { error: err.message || "Failed to fetch Shorts feed" });

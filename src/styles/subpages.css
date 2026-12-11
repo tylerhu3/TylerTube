@@ -4,6 +4,10 @@
     max-width: 1380px;
 }
 
+.container.subpage-mode.youtube-watch-active {
+    max-width: 1640px;
+}
+
 .container.subpage-mode .player-section:not(.floating-player) {
     position: static;
     width: 100%;

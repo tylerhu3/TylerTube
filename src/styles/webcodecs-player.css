@@ -214,6 +214,10 @@
     z-index: 22;
 }
 
+.yt-buffering-overlay button {
+    pointer-events: auto;
+}
+
 .yt-buffering-spinner {
     width: 48px;
     height: 48px;
@@ -726,6 +730,206 @@
     background: #0b7a75;
     border-color: #12a39c;
     color: #ffffff;
+}
+
+/* YouTube-style Miniplayer Overlay */
+.yt-drive-player.yt-mini-mode.controls-hidden {
+    cursor: grab;
+}
+
+.yt-drive-player.yt-mini-mode .yt-canvas-ClickArea {
+    touch-action: none;
+}
+
+.yt-mini-overlay {
+    position: absolute;
+    inset: 0;
+    z-index: 23;
+    display: flex;
+    flex-direction: column;
+    background: linear-gradient(
+        to bottom,
+        rgba(0, 0, 0, 0.58) 0%,
+        rgba(0, 0, 0, 0.34) 48%,
+        rgba(0, 0, 0, 0.56) 100%
+    );
+    opacity: 1;
+    transition: opacity 0.18s ease;
+    pointer-events: none;
+}
+
+.yt-drive-player.yt-mini-mode.controls-hidden .yt-mini-overlay {
+    opacity: 0;
+}
+
+.yt-drive-player.yt-mini-mode.controls-hidden .yt-mini-overlay button {
+    pointer-events: none;
+}
+
+@media (hover: hover) {
+    .yt-drive-player.yt-mini-mode:hover .yt-mini-overlay {
+        opacity: 1;
+    }
+
+    .yt-drive-player.yt-mini-mode:hover .yt-mini-overlay button {
+        pointer-events: auto;
+    }
+}
+
+.yt-mini-top {
+    position: relative;
+    z-index: 2;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 8px 0;
+}
+
+.yt-mini-top-spacer {
+    flex: 1;
+}
+
+.yt-mini-icon-btn {
+    pointer-events: auto;
+    width: 34px;
+    height: 34px;
+    border-radius: 50%;
+    border: none;
+    background: rgba(0, 0, 0, 0.32);
+    color: #ffffff;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: background 0.15s ease, transform 0.1s ease;
+}
+
+.yt-mini-icon-btn:hover {
+    background: rgba(0, 0, 0, 0.65);
+}
+
+.yt-mini-icon-btn:active {
+    transform: scale(0.92);
+}
+
+.yt-mini-icon-btn svg {
+    width: 20px;
+    height: 20px;
+    fill: currentColor;
+}
+
+.yt-mini-center {
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 18px;
+    pointer-events: none;
+}
+
+.yt-mini-ctrl-btn {
+    pointer-events: auto;
+    width: 40px;
+    height: 40px;
+    border-radius: 50%;
+    border: none;
+    background: transparent;
+    color: #ffffff;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.65));
+    transition: background 0.15s ease, transform 0.1s ease, opacity 0.15s ease;
+}
+
+.yt-mini-ctrl-btn:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.18);
+}
+
+.yt-mini-ctrl-btn:active:not(:disabled) {
+    transform: scale(0.9);
+}
+
+.yt-mini-ctrl-btn:disabled {
+    opacity: 0.35;
+    cursor: not-allowed;
+}
+
+.yt-mini-ctrl-btn svg {
+    width: 28px;
+    height: 28px;
+    fill: currentColor;
+}
+
+.yt-mini-ctrl-btn.yt-mini-play-btn {
+    width: 54px;
+    height: 54px;
+    background: rgba(0, 0, 0, 0.42);
+}
+
+.yt-mini-ctrl-btn.yt-mini-play-btn:hover {
+    background: rgba(0, 0, 0, 0.72);
+}
+
+.yt-mini-ctrl-btn.yt-mini-play-btn svg {
+    width: 34px;
+    height: 34px;
+}
+
+.yt-mini-progress {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 24;
+    padding: 0;
+    pointer-events: auto;
+}
+
+.yt-mini-progress .yt-progress-wrap {
+    height: 14px;
+    margin-bottom: 0;
+    align-items: flex-end;
+}
+
+.yt-mini-progress .yt-progress-track {
+    height: 3px;
+    border-radius: 0;
+    background: rgba(255, 255, 255, 0.24);
+}
+
+.yt-mini-progress .yt-progress-wrap:hover .yt-progress-track,
+.yt-mini-progress .yt-progress-wrap.dragging .yt-progress-track {
+    height: 5px;
+}
+
+.yt-mini-progress .yt-progress-buffered,
+.yt-mini-progress .yt-progress-hover,
+.yt-mini-progress .yt-progress-played {
+    border-radius: 0;
+}
+
+.yt-mini-progress .yt-scrubber {
+    width: 11px;
+    height: 11px;
+}
+
+.yt-mini-progress .yt-hover-time {
+    bottom: 16px;
+}
+
+.yt-drive-player.yt-mini-mode .yt-buffering-spinner {
+    width: 34px;
+    height: 34px;
+    border-width: 3px;
+}
+
+.yt-drive-player.yt-mini-mode .yt-buffering-text {
+    font-size: 0.72rem;
+    padding: 3px 9px;
 }
 
 @media (max-width: 600px) {

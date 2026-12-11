@@ -287,6 +287,7 @@ export function attachDriveWebSocketServer(httpServer, videosDir) {
             hasAudio
           });
           ffmpeg = spawn(ffmpegBin, args, {
+            windowsHide: true,
             stdio: hasAudio
               ? ["ignore", "pipe", "pipe", "pipe"]
               : ["ignore", "pipe", "pipe"]
@@ -306,6 +307,7 @@ export function attachDriveWebSocketServer(httpServer, videosDir) {
             hasAudio: true
           });
           ffmpeg = spawn(ffmpegBin, args, {
+            windowsHide: true,
             stdio: ["pipe", "pipe", "pipe", "pipe"]
           });
           activeYtDlp.stdout.pipe(ffmpeg.stdin);
@@ -322,6 +324,7 @@ export function attachDriveWebSocketServer(httpServer, videosDir) {
             hasAudio
           });
           ffmpeg = spawn(ffmpegBin, args, {
+            windowsHide: true,
             stdio: hasAudio
               ? ["ignore", "pipe", "pipe", "pipe"]
               : ["ignore", "pipe", "pipe"]

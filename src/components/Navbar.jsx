@@ -10,6 +10,7 @@ export default function Navbar({
   isTheaterMode,
   onToggleTheater,
   isSidePlayer,
+  canToggleSidePlayer = true,
   onToggleSidePlayer,
   viewMode = "desktop",
   theme = "light",
@@ -182,7 +183,12 @@ export default function Navbar({
               type="button"
               className={`btn-secondary ${isSidePlayer ? "active" : ""}`}
               onClick={onToggleSidePlayer}
-              title="Toggle Floating Side Player (S)"
+              disabled={!canToggleSidePlayer}
+              title={
+                canToggleSidePlayer
+                  ? "Toggle Floating Side Player (S)"
+                  : "Play a video to use Floating Side Player"
+              }
             >
               ⧉<span className="nav-btn-label">Side Player</span>
               <span className="nav-btn-label-short">Side</span>

@@ -31,6 +31,36 @@ export function findMatchingSubtitle(dirEntries, videoBaseName, relDirSegments) 
   return "";
 }
 
+const MAX_DESCRIPTION_BYTES = 16 * 1024;
+
+export function findMatchingDescription(dirEntries, videoBaseName, currentDir) {
+  const candidates = [
+    `${videoBaseName}.description`,
+    `${videoBaseName}.txt`
+  ];
+
+  const entryMap = new Map(
+    dirEntries
+      .filter((entry) => entry.isFile())
+      .map((entry) => [entry.name.toLowerCase(), entry.name])
+  );
+
+  for (const candidate of candidates) {
+    const matchedName = entryMap.get(candidate.toLowerCase());
+    if (!matchedName) continue;
+    try {
+      const fullPath = path.join(currentDir, matchedName);
+      const stat = fs.statSync(fullPath);
+      if (!stat.isFile() || stat.size === 0 || stat.size > MAX_DESCRIPTION_BYTES) continue;
+      const text = fs.readFileSync(fullPath, "utf8").trim();
+      if (text) return text;
+    } catch {
+      // Ignore unreadable sidecar files
+    }
+  }
+  return "";
+}
+
 export function findMatchingPoster(
   dirEntries,
   videoBaseName,
@@ -111,6 +141,12 @@ export function scanVideosDirectory(videosRoot, thumbnailsRoot) {
           relSegments.length > 1 ? relSegments.slice(1).join(" / ") : "Main";
         const relPath = [...relSegments, entry.name].join("/");
 
+        const fullDescription = findMatchingDescription(
+          entries,
+          baseName,
+          currentDir
+        );
+
         results.push({
           id: relPath,
           title: baseName,
@@ -118,6 +154,7 @@ export function scanVideosDirectory(videosRoot, thumbnailsRoot) {
           section,
           description:
             relSegments.length > 1 ? `${course} • ${section}` : course,
+          ...(fullDescription ? { fullDescription } : {}),
           duration: "MP4",
           src: `/videos/${encodeUrlPath([...relSegments, entry.name])}`,
           subtitleSrc: findMatchingSubtitle(entries, baseName, relSegments),

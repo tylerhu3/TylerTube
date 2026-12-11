@@ -104,7 +104,7 @@ export async function findTunnels() {
       "Select-Object ProcessId, CommandLine | ConvertTo-Json -Compress";
     ({ stdout } = await run(
       "powershell.exe",
-      ["-NoProfile", "-NonInteractive", "-Command", psCmd],
+      ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", psCmd],
       { windowsHide: true }
     ));
   } catch {

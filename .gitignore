@@ -44,4 +44,4 @@ nginx_temp/
 *.orig
 
 # Synced user state written by server/user-state.js (prod + dev)
-data/
+/data/

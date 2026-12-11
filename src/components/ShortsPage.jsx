@@ -2,8 +2,32 @@ import React, { useState, useEffect, useCallback, useRef, memo } from "react";
 import { formatDuration, formatViewCount } from "../utils/format";
 import { readString, writeString } from "../lib/storage";
 import { getGoogleLoginUrl } from "../lib/auth";
+import { pickRandomShortsQuery } from "../data/youtubeDiscovery";
 
 const LAST_SHORTS_QUERY_KEY = "tylertube_shorts_last_query";
+const SEEN_SHORTS_SESSION_KEY = "tylertube_shorts_seen_ids";
+const MAX_SEEN_SHORTS = 60;
+
+function readSeenShortIds() {
+  try {
+    const raw = window.sessionStorage.getItem(SEEN_SHORTS_SESSION_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed.filter((id) => typeof id === "string" && id.length === 11) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeSeenShortIds(ids) {
+  try {
+    window.sessionStorage.setItem(
+      SEEN_SHORTS_SESSION_KEY,
+      JSON.stringify(ids.slice(0, MAX_SEEN_SHORTS))
+    );
+  } catch {
+    // Ignore sessionStorage errors
+  }
+}
 
 const PRESET_TOPICS = [
   "Trending Shorts",
@@ -29,7 +53,13 @@ function toShortVideoObject(item) {
     id: `yt_${item.id}`,
     ytId: item.id,
     title: item.title,
+    author: item.author || "YouTube",
     duration: item.duration || 0,
+    viewCount: Number(item.viewCount) || 0,
+    ...(typeof item.description === "string" && item.description
+      ? { description: item.description }
+      : {}),
+    ...(item.uploadDate ? { uploadDate: item.uploadDate } : {}),
     src: `yt:${item.id}`,
     poster: item.thumbnail,
     course: "YouTube Shorts",
@@ -134,10 +164,19 @@ const ShortsPage = memo(function ShortsPage({
   favorites = {},
   onToggleFavorite,
   auth = null,
-  youtubeHistory = []
+  youtubeHistory = [],
+  englishOnly = true,
+  onToggleEnglishOnly
 }) {
+  const initialRandomTopicRef = useRef(null);
+  if (initialRandomTopicRef.current === null) {
+    const prevSaved = readString(LAST_SHORTS_QUERY_KEY, "");
+    initialRandomTopicRef.current = pickRandomShortsQuery(prevSaved ? [prevSaved] : []);
+  }
+
   const [activeTab, setActiveTab] = useState("forYou"); // "forYou" | "subscriptions" | "explore"
-  const [query, setQuery] = useState(() => readString(LAST_SHORTS_QUERY_KEY, ""));
+  const [query, setQuery] = useState(initialRandomTopicRef.current);
+  const [activeExploreQuery, setActiveExploreQuery] = useState(initialRandomTopicRef.current);
   const [results, setResults] = useState([]);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState(null);
@@ -159,90 +198,211 @@ const ShortsPage = memo(function ShortsPage({
   const [feedError, setFeedError] = useState(null);
 
   const prefetchedKeyRef = useRef("");
+  const seenIdsRef = useRef(readSeenShortIds());
 
-  const performSearch = useCallback(async (searchQuery) => {
-    const q = String(searchQuery || "").trim();
-    if (!q) return;
-
-    setIsLoading(true);
-    setError(null);
-    writeString(LAST_SHORTS_QUERY_KEY, q);
-
-    try {
-      const res = await fetch(`/api/youtube/shorts?q=${encodeURIComponent(q)}&limit=24`);
-      if (!res.ok) {
-        const errJson = await res.json().catch(() => ({}));
-        throw new Error(errJson.error || `Search failed with status ${res.status}`);
-      }
-      const data = await res.json();
-      setResults(data.items || []);
-    } catch (err) {
-      setError(err.message || "Failed to search YouTube Shorts");
-    } finally {
-      setIsLoading(false);
-    }
+  const rememberSeenShorts = useCallback((items) => {
+    if (!Array.isArray(items) || items.length === 0) return;
+    const incoming = items.map((it) => it?.id).filter((id) => typeof id === "string" && id.length === 11);
+    if (incoming.length === 0) return;
+    const merged = Array.from(new Set([...incoming, ...seenIdsRef.current])).slice(0, MAX_SEEN_SHORTS);
+    seenIdsRef.current = merged;
+    writeSeenShortIds(merged);
   }, []);
 
-  const loadTailoredShorts = useCallback(async () => {
-    setTailoredLoading(true);
-    setTailoredError(null);
+  const performSearch = useCallback(
+    async (searchQuery, { refresh = false, shuffle = false, useExclude = true } = {}) => {
+      const q = String(searchQuery || "").trim();
+      if (!q) return;
 
-    try {
-      const res = await fetch("/api/youtube/shorts/tailored?limit=24");
-      if (!res.ok) {
-        const errJson = await res.json().catch(() => ({}));
-        throw new Error(errJson.error || `Failed to load tailored shorts (${res.status})`);
+      setIsLoading(true);
+      setError(null);
+      setActiveExploreQuery(q);
+      writeString(LAST_SHORTS_QUERY_KEY, q);
+
+      try {
+        const params = new URLSearchParams({ q, limit: "24" });
+        if (refresh) params.set("refresh", "1");
+        if (shuffle || refresh) params.set("shuffle", "1");
+        if (englishOnly) params.set("lang", "en");
+        if (useExclude && seenIdsRef.current.length > 0) {
+          params.set("exclude", seenIdsRef.current.slice(0, 48).join(","));
+        }
+
+        const res = await fetch(`/api/youtube/shorts?${params.toString()}`);
+        if (!res.ok) {
+          const errJson = await res.json().catch(() => ({}));
+          throw new Error(errJson.error || `Search failed with status ${res.status}`);
+        }
+        const data = await res.json();
+        const items = data.items || [];
+        setResults(items);
+        rememberSeenShorts(items);
+      } catch (err) {
+        setError(err.message || "Failed to search YouTube Shorts");
+      } finally {
+        setIsLoading(false);
       }
-      const data = await res.json();
-      setTailoredItems(data.items || []);
-      setTailoredMeta({
-        tailored: Boolean(data.tailored),
-        sources: Array.isArray(data.sources) ? data.sources : [],
-        seedCreators: Array.isArray(data.seedCreators) ? data.seedCreators : []
-      });
-    } catch (err) {
-      setTailoredError(err.message || "Could not load tailored shorts.");
-    } finally {
-      setTailoredLoading(false);
-    }
-  }, []);
+    },
+    [englishOnly, rememberSeenShorts]
+  );
+
+  const loadTailoredShorts = useCallback(
+    async ({ refresh = false } = {}) => {
+      setTailoredLoading(true);
+      setTailoredError(null);
+
+      try {
+        const params = new URLSearchParams({ limit: "24" });
+        if (refresh) params.set("refresh", "1");
+        if (englishOnly) params.set("lang", "en");
+        if (seenIdsRef.current.length > 0) {
+          params.set("exclude", seenIdsRef.current.slice(0, 48).join(","));
+        }
+
+        const res = await fetch(`/api/youtube/shorts/tailored?${params.toString()}`);
+        if (!res.ok) {
+          const errJson = await res.json().catch(() => ({}));
+          throw new Error(errJson.error || `Failed to load tailored shorts (${res.status})`);
+        }
+        const data = await res.json();
+        const items = data.items || [];
+        setTailoredItems(items);
+        rememberSeenShorts(items);
+        setTailoredMeta({
+          tailored: Boolean(data.tailored),
+          sources: Array.isArray(data.sources) ? data.sources : [],
+          seedCreators: Array.isArray(data.seedCreators) ? data.seedCreators : []
+        });
+      } catch (err) {
+        setTailoredError(err.message || "Could not load tailored shorts.");
+      } finally {
+        setTailoredLoading(false);
+      }
+    },
+    [englishOnly, rememberSeenShorts]
+  );
 
   // Fetch personalized subscriptions shorts feed
-  const loadPersonalShortsFeed = useCallback(async () => {
-    if (!auth?.authenticated) return;
-    setFeedLoading(true);
-    setFeedError(null);
+  const loadPersonalShortsFeed = useCallback(
+    async ({ refresh = false } = {}) => {
+      if (!auth?.authenticated) return;
+      setFeedLoading(true);
+      setFeedError(null);
 
-    try {
-      const res = await fetch("/api/youtube/feed/shorts");
-      if (!res.ok) {
-        const errJson = await res.json().catch(() => ({}));
-        throw new Error(errJson.error || `Failed to fetch personalized shorts (${res.status})`);
+      try {
+        const params = new URLSearchParams({ limit: "30" });
+        if (refresh) params.set("refresh", "1");
+        if (englishOnly) params.set("lang", "en");
+        if (seenIdsRef.current.length > 0) {
+          params.set("exclude", seenIdsRef.current.slice(0, 48).join(","));
+        }
+
+        const res = await fetch(`/api/youtube/feed/shorts?${params.toString()}`);
+        if (!res.ok) {
+          const errJson = await res.json().catch(() => ({}));
+          throw new Error(errJson.error || `Failed to fetch personalized shorts (${res.status})`);
+        }
+        const data = await res.json();
+        const items = data.items || [];
+        setFeedItems(items);
+        rememberSeenShorts(items);
+      } catch (err) {
+        setFeedError(err.message || "Could not load personalized shorts. Showing fresh shorts below.");
+      } finally {
+        setFeedLoading(false);
       }
-      const data = await res.json();
-      setFeedItems(data.items || []);
-    } catch (err) {
-      setFeedError(err.message || "Could not load personalized shorts. Showing trending shorts below.");
-    } finally {
-      setFeedLoading(false);
-    }
-  }, [auth?.authenticated]);
+    },
+    [auth?.authenticated, englishOnly, rememberSeenShorts]
+  );
 
-  // Initial load: fetch tailored Shorts AND fallback trending/explore Shorts
+  // Initial load: fetch tailored Shorts AND a fresh randomized explore Shorts batch
   useEffect(() => {
-    loadTailoredShorts();
-    const initial = query || "Trending Shorts";
-    performSearch(initial);
+    loadTailoredShorts({ refresh: false });
+    performSearch(initialRandomTopicRef.current, { shuffle: true, useExclude: true });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Re-fetch tailored Shorts whenever Google auth state or YouTube history count changes
   const historyLen = youtubeHistory.length;
+  const prevAuthHistoryRef = useRef({
+    authenticated: Boolean(auth?.authenticated),
+    userId: auth?.user?.id || "",
+    historyLen
+  });
   useEffect(() => {
-    if (auth?.authenticated || historyLen > 0) {
-      loadTailoredShorts();
+    const prev = prevAuthHistoryRef.current;
+    const changed =
+      prev.authenticated !== Boolean(auth?.authenticated) ||
+      prev.userId !== (auth?.user?.id || "") ||
+      prev.historyLen !== historyLen;
+    prevAuthHistoryRef.current = {
+      authenticated: Boolean(auth?.authenticated),
+      userId: auth?.user?.id || "",
+      historyLen
+    };
+    if (changed && (auth?.authenticated || historyLen > 0)) {
+      loadTailoredShorts({ refresh: false });
     }
   }, [auth?.authenticated, auth?.user?.id, historyLen, loadTailoredShorts]);
+
+  // Re-fetch Shorts immediately when the English-only checkbox is toggled
+  const prevEnglishOnlyRef = useRef(englishOnly);
+  useEffect(() => {
+    if (prevEnglishOnlyRef.current === englishOnly) return;
+    prevEnglishOnlyRef.current = englishOnly;
+    loadTailoredShorts({ refresh: false });
+    performSearch(activeExploreQuery || initialRandomTopicRef.current, {
+      shuffle: false,
+      refresh: false,
+      useExclude: false
+    });
+    if (activeTab === "subscriptions" && auth?.authenticated) {
+      loadPersonalShortsFeed({ refresh: false });
+    } else {
+      setFeedItems([]);
+    }
+  }, [
+    englishOnly,
+    activeTab,
+    activeExploreQuery,
+    auth?.authenticated,
+    loadTailoredShorts,
+    performSearch,
+    loadPersonalShortsFeed
+  ]);
+
+  const handleFreshExploreMix = useCallback(() => {
+    const nextTopic = pickRandomShortsQuery([activeExploreQuery, query]);
+    setQuery(nextTopic);
+    performSearch(nextTopic, { refresh: true, shuffle: true, useExclude: true });
+  }, [activeExploreQuery, query, performSearch]);
+
+  const handleRefreshCurrentTab = useCallback(() => {
+    if (activeTab === "forYou") {
+      if (tailoredItems.length > 0 && !tailoredError) {
+        loadTailoredShorts({ refresh: true });
+      } else {
+        loadTailoredShorts({ refresh: true });
+        handleFreshExploreMix();
+      }
+    } else if (activeTab === "subscriptions") {
+      if (auth?.authenticated) {
+        loadPersonalShortsFeed({ refresh: true });
+      } else {
+        handleFreshExploreMix();
+      }
+    } else {
+      handleFreshExploreMix();
+    }
+  }, [
+    activeTab,
+    tailoredItems.length,
+    tailoredError,
+    auth?.authenticated,
+    loadTailoredShorts,
+    loadPersonalShortsFeed,
+    handleFreshExploreMix
+  ]);
 
   const handleTabChange = (tab) => {
     setActiveTab(tab);
@@ -397,16 +557,40 @@ const ShortsPage = memo(function ShortsPage({
           🔥 Explore Shorts
         </button>
 
-        {displayedItems.length > 0 && (
+        <div className="youtube-tabs-controls">
+          <label
+            className={`youtube-english-toggle ${englishOnly ? "is-checked" : ""}`}
+            title="Only show English Shorts recommendations"
+          >
+            <input
+              type="checkbox"
+              checked={englishOnly}
+              onChange={(e) => onToggleEnglishOnly?.(e.target.checked)}
+            />
+            <span>English only</span>
+          </label>
+
           <button
             type="button"
-            className="shorts-watch-feed-btn"
-            onClick={handleWatchFeed}
-            title="Start vertical Shorts player (Scroll / Swipe / ↑↓ to switch)"
+            className="youtube-shelf-btn"
+            onClick={handleRefreshCurrentTab}
+            disabled={tailoredLoading || feedLoading || isLoading}
+            title="Load a fresh batch of unseen Shorts"
           >
-            ▶ Watch Shorts Feed
+            {tailoredLoading || feedLoading || isLoading ? "Refreshing..." : "🎲 Fresh Shorts"}
           </button>
-        )}
+
+          {displayedItems.length > 0 && (
+            <button
+              type="button"
+              className="shorts-watch-feed-btn"
+              onClick={handleWatchFeed}
+              title="Start vertical Shorts player (Scroll / Swipe / ↑↓ to switch)"
+            >
+              ▶ Watch Shorts Feed
+            </button>
+          )}
+        </div>
       </div>
 
       <div className="shorts-hero">
@@ -498,7 +682,7 @@ const ShortsPage = memo(function ShortsPage({
           <button
             type="button"
             className="youtube-shelf-btn"
-            onClick={loadTailoredShorts}
+            onClick={() => loadTailoredShorts({ refresh: true })}
             disabled={tailoredLoading}
           >
             {tailoredLoading ? "Refreshing..." : "↻ Refresh"}

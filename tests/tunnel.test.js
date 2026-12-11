@@ -90,11 +90,21 @@ test("parseNetstatPorts: extracts listening TCP ports for a specific PID", () =>
 test("renderWindowsNginxConf: rewrites worker_processes and repo root path", () => {
   const sample = [
     "worker_processes auto;",
+    "    open_file_cache          max=1000 inactive=20s;",
+    "    open_file_cache_valid    30s;",
+    "    open_file_cache_min_uses 2;",
+    "    open_file_cache_errors   on;",
     "root   /Users/Shared/MyStreamingApp/dist;",
     "alias  /Users/Shared/MyStreamingApp/public/videos/;"
   ].join("\n");
   const rendered = renderWindowsNginxConf(sample, "C:\\Users\\Tyler\\Projects\\TylerTube\\");
   assert.match(rendered, /^worker_processes 1;/m);
+  assert.match(rendered, /^\s*open_file_cache\s+off;/m);
+  assert.ok(!rendered.includes("open_file_cache_valid"));
   assert.ok(rendered.includes("root   C:/Users/Tyler/Projects/TylerTube/dist;"));
   assert.ok(rendered.includes("alias  C:/Users/Tyler/Projects/TylerTube/public/videos/;"));
+
+  const withSpaces = renderWindowsNginxConf(sample, "C:\\Users\\tyler\\Tyler's Projects\\TylerTube\\");
+  assert.ok(withSpaces.includes("root   \"C:/Users/tyler/Tyler's Projects/TylerTube/dist\";"));
+  assert.ok(withSpaces.includes("alias  \"C:/Users/tyler/Tyler's Projects/TylerTube/public/videos/\";"));
 });

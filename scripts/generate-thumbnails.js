@@ -49,22 +49,26 @@ export async function generateThumbnailForVideo(videoPath, outputPath) {
   const timestamps = ["00:00:05", "00:00:01", "00:00:00"];
   for (const ss of timestamps) {
     try {
-      await execFileAsync(findFfmpegBinary(), [
-        "-y",
-        "-ss",
-        ss,
-        "-i",
-        videoPath,
-        "-frames:v",
-        "1",
-        "-vf",
-        "scale=480:-2",
-        "-q:v",
-        "4",
-        "-update",
-        "1",
-        outputPath
-      ]);
+      await execFileAsync(
+        findFfmpegBinary(),
+        [
+          "-y",
+          "-ss",
+          ss,
+          "-i",
+          videoPath,
+          "-frames:v",
+          "1",
+          "-vf",
+          "scale=480:-2",
+          "-q:v",
+          "4",
+          "-update",
+          "1",
+          outputPath
+        ],
+        { windowsHide: true }
+      );
       const stat = fs.statSync(outputPath);
       if (stat.size > 0) {
         return true;

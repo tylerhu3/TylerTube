@@ -7,7 +7,9 @@ import {
   pickRandomSearch,
   pickRandomSuggestedSearches,
   pickQueryForSection,
-  pickInitialShelves
+  pickInitialShelves,
+  buildTailoredShelves,
+  buildPersonalizedSuggestions
 } from "../data/youtubeDiscovery";
 import {
   extractPlaylistIdFromInput,
@@ -27,8 +29,67 @@ import YouTubePlaylistsSection, {
 const RECENT_SEARCHES_KEY = "tylertube_youtube_recent_searches";
 const SAVED_META_KEY = "tylertube_youtube_saved_meta";
 const CUSTOM_PLAYLISTS_KEY = "tylertube_youtube_playlists";
+const SEEN_YOUTUBE_SESSION_KEY = "tylertube_youtube_seen_ids";
+const LAST_EXPLORE_QUERY_KEY = "tylertube_youtube_last_explore_query";
 const MAX_RECENT_SEARCHES = 8;
+const MAX_SEEN_YOUTUBE = 80;
 const INITIAL_SHELF_COUNT = 3;
+
+function readSeenVideoIds() {
+  try {
+    const raw = window.sessionStorage.getItem(SEEN_YOUTUBE_SESSION_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed)
+      ? parsed.filter((id) => typeof id === "string" && id.length === 11)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeSeenVideoIds(ids) {
+  try {
+    window.sessionStorage.setItem(
+      SEEN_YOUTUBE_SESSION_KEY,
+      JSON.stringify(ids.slice(0, MAX_SEEN_YOUTUBE))
+    );
+  } catch {
+    // Ignore sessionStorage errors
+  }
+}
+
+function readLastExploreQuery() {
+  try {
+    return window.sessionStorage.getItem(LAST_EXPLORE_QUERY_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+function writeLastExploreQuery(q) {
+  try {
+    if (q) window.sessionStorage.setItem(LAST_EXPLORE_QUERY_KEY, q);
+  } catch {
+    // Ignore sessionStorage errors
+  }
+}
+
+function getFeedSourceLabel(feedSource) {
+  switch (feedSource) {
+    case "subscription":
+      return "Subscribed";
+    case "tailored-creator":
+      return "For You";
+    case "tailored-topic":
+      return "Matches Your Interests";
+    case "tailored-search":
+      return "From Your Searches";
+    case "liked":
+      return "Liked";
+    default:
+      return "WebCodecs Stream";
+  }
+}
 
 const SUPPORTED_BROWSERS = [
   { id: "chrome", label: "Chrome" },
@@ -136,7 +197,11 @@ function VideoCard({
               {isFromYouTube ? "Watched on YouTube" : "Watched on TylerTube"}
             </span>
           ) : (
-            <span className="youtube-card-badge">WebCodecs Stream</span>
+            <span
+              className={`youtube-card-badge ${item.feedSource ? "source-tailored" : ""}`}
+            >
+              {getFeedSourceLabel(item.feedSource)}
+            </span>
           )}
           <div className="youtube-card-footer-actions">
             {onAddToPlaylist && (
@@ -350,21 +415,21 @@ export default function YouTubePage({
   onTogglePlaylistShuffle,
   onClearActivePlaylist,
   onPrevPlaylistVideo,
-  onNextPlaylistVideo
+  onNextPlaylistVideo,
+  englishOnly = true,
+  onToggleEnglishOnly,
+  onRecommendedFeedChange
 }) {
-  // Landing page always starts with a completely random creative search
+  // Fresh random fallback query for Explore (always differs from last visit)
   const initialRandomRef = useRef(null);
   if (initialRandomRef.current === null) {
-    initialRandomRef.current = pickRandomSearch();
+    initialRandomRef.current = pickRandomSearch(readLastExploreQuery());
   }
 
-  const [activeTab, setActiveTab] = useState(initialTab || "explore"); // "explore" | "subscriptions" | "liked" | "saved" | "recent"
-  const [query, setQuery] = useState(initialRandomRef.current);
+  const [activeTab, setActiveTab] = useState(initialTab || "forYou"); // "forYou" | "explore" | "subscriptions" | "liked" | "playlists" | "saved" | "recent"
+  const [query, setQuery] = useState("");
   const [activeSearchQuery, setActiveSearchQuery] = useState(initialRandomRef.current);
   const [searchContextLabel, setSearchContextLabel] = useState("🎲 Random Landing Pick");
-  const [suggestedTopics, setSuggestedTopics] = useState(() =>
-    pickRandomSuggestedSearches(9, [initialRandomRef.current])
-  );
   const [recentSearches, setRecentSearches] = useState(() => {
     const saved = readJSON(RECENT_SEARCHES_KEY, []);
     return Array.isArray(saved) ? saved : [];
@@ -373,6 +438,29 @@ export default function YouTubePage({
     const saved = readJSON(SAVED_META_KEY, {});
     return saved && typeof saved === "object" ? saved : {};
   });
+  const [suggestedTopics, setSuggestedTopics] = useState(() =>
+    pickRandomSuggestedSearches(9, [initialRandomRef.current])
+  );
+
+  // Tailored "For You" main feed state
+  const [tailoredItems, setTailoredItems] = useState([]);
+  const [tailoredMeta, setTailoredMeta] = useState({
+    tailored: false,
+    authenticated: false,
+    sources: [],
+    seedCreators: [],
+    seedTopics: []
+  });
+  const [tailoredLoading, setTailoredLoading] = useState(false);
+  const [tailoredError, setTailoredError] = useState(null);
+  const seenIdsRef = useRef(readSeenVideoIds());
+  const lastServerAuthRef = useRef(null);
+  const recentSearchesRef = useRef(recentSearches);
+  recentSearchesRef.current = recentSearches;
+  const savedVideoMetaRef = useRef(savedVideoMeta);
+  savedVideoMetaRef.current = savedVideoMeta;
+  const favoritesRef = useRef(favorites);
+  favoritesRef.current = favorites;
 
   // YouTube Playlists state (custom local playlists + signed-in YouTube playlists + opened playlist)
   const [customPlaylists, setCustomPlaylists] = useState(() => {
@@ -624,8 +712,59 @@ export default function YouTubePage({
     return items;
   }, [favorites, savedVideoMeta, recentVideos, results]);
 
+  const rememberSeenVideos = useCallback((items) => {
+    if (!Array.isArray(items) || items.length === 0) return;
+    const incoming = items
+      .map((it) => it?.id)
+      .filter((id) => typeof id === "string" && id.length === 11);
+    if (incoming.length === 0) return;
+    const merged = Array.from(new Set([...incoming, ...seenIdsRef.current])).slice(
+      0,
+      MAX_SEEN_YOUTUBE
+    );
+    seenIdsRef.current = merged;
+    writeSeenVideoIds(merged);
+  }, []);
+
+  const getClientTopicSignals = useCallback(() => {
+    const signals = [];
+    const seen = new Set();
+    const pushSignal = (raw) => {
+      const clean = String(raw || "").trim();
+      const key = clean.toLowerCase();
+      if (!clean || clean.length < 2 || seen.has(key) || isLikelyYouTubeUrl(clean)) return;
+      seen.add(key);
+      signals.push(clean);
+    };
+
+    for (const term of recentSearchesRef.current || []) {
+      pushSignal(term);
+    }
+
+    const favMap = favoritesRef.current || {};
+    const metaMap = savedVideoMetaRef.current || {};
+    for (const [videoId, favEntry] of Object.entries(favMap)) {
+      if (!videoId.startsWith("yt_") || !favEntry) continue;
+      const author = metaMap[videoId]?.author;
+      if (author && author.toLowerCase() !== "youtube") {
+        pushSignal(author);
+      }
+    }
+
+    return signals.slice(0, 10);
+  }, []);
+
   const performSearch = useCallback(
-    async (searchQuery, { saveToHistory = false, contextLabel = "" } = {}) => {
+    async (
+      searchQuery,
+      {
+        saveToHistory = false,
+        contextLabel = "",
+        shuffle = false,
+        refresh = false,
+        useExclude = false
+      } = {}
+    ) => {
       const q = String(searchQuery || "").trim();
       if (!q) return;
 
@@ -638,129 +777,335 @@ export default function YouTubePage({
       }
 
       try {
-        const res = await fetch(
-          `/api/youtube/search?q=${encodeURIComponent(q)}&limit=16`
-        );
+        const params = new URLSearchParams({ q, limit: "16" });
+        if (shuffle) params.set("shuffle", "1");
+        if (refresh) params.set("refresh", "1");
+        if (englishOnly) params.set("lang", "en");
+        if (useExclude && seenIdsRef.current.length > 0) {
+          params.set("exclude", seenIdsRef.current.slice(0, 60).join(","));
+        }
+
+        const res = await fetch(`/api/youtube/search?${params.toString()}`);
         if (!res.ok) {
           const errJson = await res.json().catch(() => ({}));
           throw new Error(errJson.error || `Search failed with status ${res.status}`);
         }
         const data = await res.json();
-        setResults(data.items || []);
+        const items = data.items || [];
+        setResults(items);
+        if (shuffle || useExclude) {
+          rememberSeenVideos(items);
+          writeLastExploreQuery(q);
+        }
       } catch (err) {
         setError(err.message || "Failed to search YouTube");
       } finally {
         setIsLoading(false);
       }
     },
-    [recordRecentSearch]
+    [englishOnly, recordRecentSearch, rememberSeenVideos]
   );
 
-  const fetchShelfVideos = useCallback(async (shelfId, searchQuery) => {
-    setShelfData((prev) => ({
-      ...prev,
-      [shelfId]: { ...(prev[shelfId] || {}), loading: true, error: null }
-    }));
+  const fetchShelfVideos = useCallback(
+    async (shelfId, searchQuery, { shuffle = true, refresh = false } = {}) => {
+      setShelfData((prev) => ({
+        ...prev,
+        [shelfId]: { ...(prev[shelfId] || {}), loading: true, error: null }
+      }));
 
-    try {
-      const res = await fetch(
-        `/api/youtube/search?q=${encodeURIComponent(searchQuery)}&limit=8`
-      );
-      if (!res.ok) {
-        const errJson = await res.json().catch(() => ({}));
-        throw new Error(errJson.error || `Failed (${res.status})`);
+      try {
+        const params = new URLSearchParams({ q: searchQuery, limit: "8" });
+        if (shuffle) params.set("shuffle", "1");
+        if (refresh) params.set("refresh", "1");
+        if (englishOnly) params.set("lang", "en");
+        if (seenIdsRef.current.length > 0) {
+          params.set("exclude", seenIdsRef.current.slice(0, 48).join(","));
+        }
+
+        const res = await fetch(`/api/youtube/search?${params.toString()}`);
+        if (!res.ok) {
+          const errJson = await res.json().catch(() => ({}));
+          throw new Error(errJson.error || `Failed (${res.status})`);
+        }
+        const data = await res.json();
+        const items = data.items || [];
+        setShelfData((prev) => ({
+          ...prev,
+          [shelfId]: {
+            loading: false,
+            error: null,
+            items
+          }
+        }));
+      } catch (err) {
+        setShelfData((prev) => ({
+          ...prev,
+          [shelfId]: {
+            loading: false,
+            error: err.message || "Could not load section",
+            items: prev[shelfId]?.items || []
+          }
+        }));
       }
-      const data = await res.json();
-      setShelfData((prev) => ({
-        ...prev,
-        [shelfId]: {
-          loading: false,
-          error: null,
-          items: data.items || []
-        }
-      }));
-    } catch (err) {
-      setShelfData((prev) => ({
-        ...prev,
-        [shelfId]: {
-          loading: false,
-          error: err.message || "Could not load section",
-          items: prev[shelfId]?.items || []
-        }
-      }));
-    }
-  }, []);
+    },
+    [englishOnly]
+  );
 
-  // Load initial random landing search, then hydrate initial discovery shelves
+  const hydrateShelves = useCallback(
+    (nextShelves, { refresh = false } = {}) => {
+      setShelves(nextShelves);
+      for (const shelf of nextShelves) {
+        fetchShelfVideos(shelf.id, shelf.activeQuery, { shuffle: true, refresh });
+      }
+    },
+    [fetchShelfVideos]
+  );
+
+  const loadTailoredFeed = useCallback(
+    async ({ refresh = false, hydrateDiscoveryShelves = false } = {}) => {
+      setTailoredLoading(true);
+      setTailoredError(null);
+
+      try {
+        const params = new URLSearchParams({ limit: "24", shuffle: "1" });
+        if (refresh) params.set("refresh", "1");
+        if (englishOnly) params.set("lang", "en");
+        if (seenIdsRef.current.length > 0) {
+          params.set("exclude", seenIdsRef.current.slice(0, 60).join(","));
+        }
+        const clientTopics = getClientTopicSignals();
+        if (clientTopics.length > 0) {
+          params.set("topics", clientTopics.join(","));
+        }
+
+        const res = await fetch(`/api/youtube/tailored?${params.toString()}`);
+        if (!res.ok) {
+          const errJson = await res.json().catch(() => ({}));
+          throw new Error(errJson.error || `Failed to load tailored feed (${res.status})`);
+        }
+        const data = await res.json();
+        const items = Array.isArray(data.items) ? data.items : [];
+        const seedCreators = Array.isArray(data.seedCreators) ? data.seedCreators : [];
+        const seedTopics = Array.isArray(data.seedTopics) ? data.seedTopics : [];
+        const sources = Array.isArray(data.sources) ? data.sources : [];
+        const isTailored = Boolean(data.tailored) && items.length > 0;
+
+        lastServerAuthRef.current = Boolean(data.authenticated);
+        setTailoredItems(items);
+        setTailoredMeta({
+          tailored: isTailored,
+          authenticated: Boolean(data.authenticated),
+          sources,
+          seedCreators,
+          seedTopics
+        });
+
+        if (isTailored) {
+          rememberSeenVideos(items);
+          setSuggestedTopics(
+            buildPersonalizedSuggestions({
+              seedCreators,
+              seedTopics,
+              recentSearches: recentSearchesRef.current,
+              count: 9
+            })
+          );
+          if (hydrateDiscoveryShelves) {
+            const nextShelves = buildTailoredShelves({
+              seedCreators,
+              seedTopics,
+              recentSearches: recentSearchesRef.current,
+              count: INITIAL_SHELF_COUNT
+            });
+            hydrateShelves(nextShelves, { refresh });
+          }
+        } else {
+          // Brand-new visitor without auth/history/searches: roll a fresh randomized explore mix
+          await performSearch(initialRandomRef.current, {
+            saveToHistory: false,
+            contextLabel: "🎲 Random Landing Pick",
+            shuffle: true,
+            useExclude: true
+          });
+          if (hydrateDiscoveryShelves) {
+            const fallbackShelves = pickInitialShelves(INITIAL_SHELF_COUNT);
+            hydrateShelves(fallbackShelves, { refresh });
+          }
+        }
+      } catch (err) {
+        setTailoredError(err.message || "Could not load personalized YouTube feed.");
+        await performSearch(initialRandomRef.current, {
+          saveToHistory: false,
+          contextLabel: "🎲 Random Landing Pick",
+          shuffle: true,
+          useExclude: true
+        });
+        if (hydrateDiscoveryShelves) {
+          const fallbackShelves = pickInitialShelves(INITIAL_SHELF_COUNT);
+          hydrateShelves(fallbackShelves, { refresh: false });
+        }
+      } finally {
+        setTailoredLoading(false);
+      }
+    },
+    [englishOnly, getClientTopicSignals, rememberSeenVideos, hydrateShelves, performSearch]
+  );
+
+  // Every visit to the YouTube page loads a freshly randomized, tailored feed + discovery shelves
   useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      await performSearch(initialRandomRef.current, {
-        saveToHistory: false,
-        contextLabel: "🎲 Random Landing Pick"
-      });
-      if (cancelled) return;
-      // Load the initial themed shelves right after main results arrive
-      for (const shelf of shelves) {
-        if (cancelled) break;
-        fetchShelfVideos(shelf.id, shelf.activeQuery);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
+    loadTailoredFeed({ refresh: false, hydrateDiscoveryShelves: true });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Fetch subscriptions feed
-  const loadSubscriptionsFeed = useCallback(async () => {
-    if (!auth?.authenticated) return;
-    setFeedLoading(true);
-    setFeedError(null);
-
-    try {
-      const res = await fetch("/api/youtube/feed");
-      if (!res.ok) {
-        const errJson = await res.json().catch(() => ({}));
-        throw new Error(
-          errJson.error || `Failed to fetch subscriptions (${res.status})`
-        );
-      }
-      const data = await res.json();
-      setFeedItems(data.items || []);
-    } catch (err) {
-      setFeedError(
-        err.message || "Unable to load subscriptions feed. Showing explore view."
-      );
-    } finally {
-      setFeedLoading(false);
+  // Re-tailor if user signs in/out after initial load, or if watch history becomes available
+  const prevAuthUserIdRef = useRef(auth?.user?.id || "");
+  useEffect(() => {
+    if (lastServerAuthRef.current === null) return;
+    const currentUserId = auth?.user?.id || "";
+    const authChanged =
+      Boolean(auth?.authenticated) !== lastServerAuthRef.current ||
+      (auth?.authenticated && prevAuthUserIdRef.current && prevAuthUserIdRef.current !== currentUserId);
+    prevAuthUserIdRef.current = currentUserId;
+    if (authChanged) {
+      loadTailoredFeed({ refresh: true, hydrateDiscoveryShelves: true });
     }
-  }, [auth]);
+  }, [auth?.authenticated, auth?.user?.id, loadTailoredFeed]);
 
-  // Fetch liked videos
-  const loadLikedVideos = useCallback(async () => {
-    if (!auth?.authenticated) return;
-    setFeedLoading(true);
-    setFeedError(null);
-
-    try {
-      const res = await fetch("/api/youtube/liked");
-      if (!res.ok) {
-        const errJson = await res.json().catch(() => ({}));
-        throw new Error(
-          errJson.error || `Failed to fetch liked videos (${res.status})`
-        );
-      }
-      const data = await res.json();
-      setFeedItems(data.items || []);
-    } catch (err) {
-      setFeedError(
-        err.message || "Unable to load liked videos. Showing explore view."
-      );
-    } finally {
-      setFeedLoading(false);
+  const prevHistoryLenRef = useRef(recentVideos.length);
+  useEffect(() => {
+    const prevLen = prevHistoryLenRef.current;
+    prevHistoryLenRef.current = recentVideos.length;
+    if (
+      lastServerAuthRef.current !== null &&
+      recentVideos.length > prevLen &&
+      (!tailoredMeta.tailored || recentVideos.length - prevLen >= 3)
+    ) {
+      loadTailoredFeed({ refresh: true, hydrateDiscoveryShelves: true });
     }
-  }, [auth]);
+  }, [recentVideos.length, tailoredMeta.tailored, loadTailoredFeed]);
+
+  // Fetch subscriptions feed (supports randomization & refresh)
+  const loadSubscriptionsFeed = useCallback(
+    async ({ refresh = false, shuffle = true } = {}) => {
+      if (!auth?.authenticated) return;
+      setFeedLoading(true);
+      setFeedError(null);
+
+      try {
+        const params = new URLSearchParams();
+        if (refresh) params.set("refresh", "1");
+        if (shuffle) params.set("shuffle", "1");
+        if (englishOnly) params.set("lang", "en");
+        if (shuffle && seenIdsRef.current.length > 0) {
+          params.set("exclude", seenIdsRef.current.slice(0, 60).join(","));
+        }
+        const qs = params.toString();
+        const res = await fetch(`/api/youtube/feed${qs ? `?${qs}` : ""}`);
+        if (!res.ok) {
+          const errJson = await res.json().catch(() => ({}));
+          throw new Error(
+            errJson.error || `Failed to fetch subscriptions (${res.status})`
+          );
+        }
+        const data = await res.json();
+        const items = data.items || [];
+        setFeedItems(items);
+        if (shuffle) rememberSeenVideos(items);
+      } catch (err) {
+        setFeedError(
+          err.message || "Unable to load subscriptions feed. Showing explore view."
+        );
+      } finally {
+        setFeedLoading(false);
+      }
+    },
+    [auth, englishOnly, rememberSeenVideos]
+  );
+
+  // Fetch liked videos (supports randomization & refresh)
+  const loadLikedVideos = useCallback(
+    async ({ refresh = false, shuffle = true } = {}) => {
+      if (!auth?.authenticated) return;
+      setFeedLoading(true);
+      setFeedError(null);
+
+      try {
+        const params = new URLSearchParams();
+        if (refresh) params.set("refresh", "1");
+        if (shuffle) params.set("shuffle", "1");
+        if (englishOnly) params.set("lang", "en");
+        if (shuffle && seenIdsRef.current.length > 0) {
+          params.set("exclude", seenIdsRef.current.slice(0, 60).join(","));
+        }
+        const qs = params.toString();
+        const res = await fetch(`/api/youtube/liked${qs ? `?${qs}` : ""}`);
+        if (!res.ok) {
+          const errJson = await res.json().catch(() => ({}));
+          throw new Error(
+            errJson.error || `Failed to fetch liked videos (${res.status})`
+          );
+        }
+        const data = await res.json();
+        const items = data.items || [];
+        setFeedItems(items);
+        if (shuffle) rememberSeenVideos(items);
+      } catch (err) {
+        setFeedError(
+          err.message || "Unable to load liked videos. Showing explore view."
+        );
+      } finally {
+        setFeedLoading(false);
+      }
+    },
+    [auth, englishOnly, rememberSeenVideos]
+  );
+
+  // Re-fetch recommendations immediately when the English-only checkbox is toggled
+  const prevEnglishOnlyRef = useRef(englishOnly);
+  const shelvesRef = useRef(shelves);
+  shelvesRef.current = shelves;
+  useEffect(() => {
+    if (prevEnglishOnlyRef.current === englishOnly) return;
+    prevEnglishOnlyRef.current = englishOnly;
+    if (activeTab === "forYou") {
+      setResults([]);
+      loadTailoredFeed({ refresh: false, hydrateDiscoveryShelves: true });
+    } else if (activeTab === "explore") {
+      performSearch(activeSearchQuery || initialRandomRef.current, {
+        saveToHistory: false,
+        contextLabel: searchContextLabel,
+        shuffle: false,
+        refresh: false,
+        useExclude: false
+      });
+      for (const shelf of shelvesRef.current) {
+        fetchShelfVideos(shelf.id, shelf.activeQuery, { shuffle: true, refresh: false });
+      }
+    } else if (activeTab === "subscriptions") {
+      setResults([]);
+      if (auth?.authenticated) {
+        loadSubscriptionsFeed({ refresh: false, shuffle: false });
+      }
+    } else if (activeTab === "liked") {
+      setResults([]);
+      if (auth?.authenticated) {
+        loadLikedVideos({ refresh: false, shuffle: false });
+      }
+    } else {
+      setResults([]);
+    }
+  }, [
+    englishOnly,
+    activeTab,
+    activeSearchQuery,
+    searchContextLabel,
+    auth?.authenticated,
+    loadTailoredFeed,
+    performSearch,
+    fetchShelfVideos,
+    loadSubscriptionsFeed,
+    loadLikedVideos
+  ]);
 
   // Fetch signed-in user's YouTube playlists
   const loadAccountPlaylists = useCallback(async () => {
@@ -967,10 +1312,22 @@ export default function YouTubePage({
   const handleTabChange = (tab) => {
     setActiveTab(tab);
     setFeedError(null);
-    if (tab === "subscriptions") {
-      if (auth?.authenticated) loadSubscriptionsFeed();
+    if (tab === "forYou") {
+      loadTailoredFeed({ refresh: false, hydrateDiscoveryShelves: false });
+    } else if (tab === "explore") {
+      if (results.length === 0 && !isLoading) {
+        const nextQuery = pickRandomSearch(activeSearchQuery || readLastExploreQuery());
+        performSearch(nextQuery, {
+          saveToHistory: false,
+          contextLabel: "🎲 Random Discovery",
+          shuffle: true,
+          useExclude: true
+        });
+      }
+    } else if (tab === "subscriptions") {
+      if (auth?.authenticated) loadSubscriptionsFeed({ shuffle: true });
     } else if (tab === "liked") {
-      if (auth?.authenticated) loadLikedVideos();
+      if (auth?.authenticated) loadLikedVideos({ shuffle: true });
     } else if (tab === "playlists") {
       if (auth?.authenticated) loadAccountPlaylists();
     }
@@ -994,7 +1351,11 @@ export default function YouTubePage({
         id: `yt_${info.id}`,
         ytId: info.id,
         title: info.title,
+        author: info.author || "YouTube",
         duration: info.duration || 0,
+        viewCount: Number(info.viewCount) || 0,
+        uploadDate: info.uploadDate || "",
+        description: info.description || "",
         src: `yt:${info.id}`,
         poster: info.thumbnail,
         course: "YouTube",
@@ -1039,13 +1400,42 @@ export default function YouTubePage({
     setActiveTab("explore");
     performSearch(next, {
       saveToHistory: false,
-      contextLabel: "🎲 Random Pick"
+      contextLabel: "🎲 Random Pick",
+      shuffle: true,
+      refresh: true,
+      useExclude: true
     });
+  };
+
+  const handleRefreshCurrentTab = () => {
+    if (activeTab === "forYou") {
+      loadTailoredFeed({ refresh: true, hydrateDiscoveryShelves: true });
+    } else if (activeTab === "subscriptions") {
+      if (auth?.authenticated) {
+        loadSubscriptionsFeed({ refresh: true, shuffle: true });
+      } else {
+        handleSurpriseMe();
+      }
+    } else if (activeTab === "liked") {
+      if (auth?.authenticated) {
+        loadLikedVideos({ refresh: true, shuffle: true });
+      } else {
+        handleSurpriseMe();
+      }
+    } else {
+      handleSurpriseMe();
+    }
   };
 
   const handleShuffleSuggestions = () => {
     setSuggestedTopics((prev) =>
-      pickRandomSuggestedSearches(9, [...prev, activeSearchQuery])
+      buildPersonalizedSuggestions({
+        seedCreators: tailoredMeta.seedCreators,
+        seedTopics: tailoredMeta.seedTopics,
+        recentSearches,
+        count: 9,
+        exclude: [...prev, activeSearchQuery]
+      })
     );
   };
 
@@ -1061,7 +1451,9 @@ export default function YouTubePage({
     setActiveTab("explore");
     performSearch(nextQuery, {
       saveToHistory: false,
-      contextLabel: `${section.emoji} ${section.title}`
+      contextLabel: `${section.emoji} ${section.title}`,
+      shuffle: true,
+      useExclude: true
     });
     resultsSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
   };
@@ -1069,13 +1461,24 @@ export default function YouTubePage({
   const handleRerollShelf = (shelfId, keepQuery = false) => {
     const target = shelves.find((s) => s.id === shelfId);
     if (!target) return;
-    const nextQuery = keepQuery
-      ? target.activeQuery
-      : pickQueryForSection(shelfId, target.activeQuery);
+
+    let nextQuery = target.activeQuery;
+    if (!keepQuery) {
+      if (target.isTailored && Array.isArray(target.queryPool) && target.queryPool.length > 0) {
+        const candidates = target.queryPool.filter(
+          (q) => q.toLowerCase() !== String(target.activeQuery || "").toLowerCase()
+        );
+        const pool = candidates.length > 0 ? candidates : target.queryPool;
+        nextQuery = pool[Math.floor(Math.random() * pool.length)];
+      } else {
+        nextQuery = pickQueryForSection(shelfId, target.activeQuery);
+      }
+    }
+
     setShelves((prev) =>
       prev.map((s) => (s.id === shelfId ? { ...s, activeQuery: nextQuery } : s))
     );
-    fetchShelfVideos(shelfId, nextQuery);
+    fetchShelfVideos(shelfId, nextQuery, { shuffle: true, refresh: !keepQuery });
   };
 
   const handleExploreAllShelf = (shelf) => {
@@ -1101,16 +1504,22 @@ export default function YouTubePage({
     if (batch.length === 0) return;
     setShelves((prev) => [...prev, ...batch]);
     for (const shelf of batch) {
-      fetchShelfVideos(shelf.id, shelf.activeQuery);
+      fetchShelfVideos(shelf.id, shelf.activeQuery, { shuffle: true });
     }
   };
 
-  const handleCardClick = (item) => {
+  const handleCardClick = (item, queueItems = null, queueTitle = "YouTube") => {
     const videoObj = {
       id: `yt_${item.id}`,
       ytId: item.id,
       title: item.title,
+      author: item.author || "YouTube",
       duration: item.duration || 0,
+      viewCount: Number(item.viewCount) || 0,
+      ...(typeof item.description === "string" && item.description
+        ? { description: item.description }
+        : {}),
+      ...(item.uploadDate ? { uploadDate: item.uploadDate } : {}),
       src: `yt:${item.id}`,
       poster: item.thumbnail,
       course: "YouTube",
@@ -1118,7 +1527,16 @@ export default function YouTubePage({
       isYouTube: true,
       watchedOnYouTube: Boolean(item.watchedOnYouTube)
     };
-    onSelectYouTubeVideo?.(videoObj);
+    const queueContext =
+      Array.isArray(queueItems) && queueItems.length > 1
+        ? {
+          id: `yt_queue_${activeTab}_${queueTitle}`,
+          title: queueTitle,
+          items: queueItems,
+          isImplicitQueue: true
+        }
+        : null;
+    onSelectYouTubeVideo?.(videoObj, queueContext);
   };
 
   const handleClearRecentSearches = () => {
@@ -1130,12 +1548,60 @@ export default function YouTubePage({
     onClearYouTubeHistory?.("all");
   };
 
+  const isForYouTab = activeTab === "forYou";
   const isPersonalTab = activeTab === "subscriptions" || activeTab === "liked";
+  const hasTailoredFeed = isForYouTab && !tailoredError && tailoredItems.length > 0;
   const hasPersonalFeed =
     isPersonalTab && auth?.authenticated && !feedError && feedItems.length > 0;
   const showFallbackToExplore =
     isPersonalTab && (!auth?.authenticated || feedError);
-  const displayedExploreOrFeed = hasPersonalFeed ? feedItems : results;
+  const showForYouSignInHint =
+    isForYouTab && !tailoredLoading && !hasTailoredFeed && !auth?.authenticated;
+
+  const displayedExploreOrFeed = hasTailoredFeed
+    ? tailoredItems
+    : hasPersonalFeed
+      ? feedItems
+      : results;
+
+  const recommendedFeedLabel = useMemo(() => {
+    if (hasTailoredFeed) return "Recommended";
+    if (activeTab === "subscriptions" && hasPersonalFeed) return "Subscriptions";
+    if (activeTab === "liked" && hasPersonalFeed) return "Liked Videos";
+    if (activeSearchQuery) return `Up Next · ${activeSearchQuery}`;
+    return "Recommended";
+  }, [hasTailoredFeed, hasPersonalFeed, activeTab, activeSearchQuery]);
+
+  useEffect(() => {
+    if (!onRecommendedFeedChange) return;
+    if (Array.isArray(displayedExploreOrFeed) && displayedExploreOrFeed.length > 0) {
+      onRecommendedFeedChange(displayedExploreOrFeed, recommendedFeedLabel);
+    }
+  }, [displayedExploreOrFeed, recommendedFeedLabel, onRecommendedFeedChange]);
+
+  const isFeedBusy =
+    (isForYouTab && tailoredLoading && tailoredItems.length === 0) ||
+    (isPersonalTab && feedLoading && feedItems.length === 0) ||
+    (!hasTailoredFeed && !hasPersonalFeed && isLoading);
+
+  const tailoredSourceLabel = useMemo(() => {
+    const s = tailoredMeta.sources || [];
+    const parts = [];
+    if (s.includes("subscriptions")) parts.push("subscriptions");
+    if (s.includes("liked")) parts.push("likes");
+    if (s.includes("history")) parts.push("watch history");
+    if (s.includes("searches")) parts.push("recent searches");
+    if (parts.length === 0) return "Tailored to your interests";
+    if (parts.length === 1) return `Tailored to your ${parts[0]}`;
+    const last = parts.pop();
+    return `Tailored to your ${parts.join(", ")} & ${last}`;
+  }, [tailoredMeta.sources]);
+
+  const showFeedRefreshBtn =
+    activeTab === "forYou" ||
+    activeTab === "explore" ||
+    activeTab === "subscriptions" ||
+    activeTab === "liked";
 
   return (
     <div className="youtube-page">
@@ -1143,10 +1609,17 @@ export default function YouTubePage({
       <div className="youtube-tabs-bar">
         <button
           type="button"
+          className={`youtube-tab-btn ${activeTab === "forYou" ? "active" : ""}`}
+          onClick={() => handleTabChange("forYou")}
+        >
+          ✨ For You
+        </button>
+        <button
+          type="button"
           className={`youtube-tab-btn ${activeTab === "explore" ? "active" : ""}`}
           onClick={() => handleTabChange("explore")}
         >
-          🔍 Explore & Search
+          🔍 Explore &amp; Search
         </button>
         <button
           type="button"
@@ -1194,11 +1667,40 @@ export default function YouTubePage({
             <span className="youtube-tab-count">{recentVideos.length}</span>
           )}
         </button>
+
+        {showFeedRefreshBtn && (
+          <div className="youtube-tabs-controls">
+            <label
+              className={`youtube-english-toggle ${englishOnly ? "is-checked" : ""}`}
+              title="Only show English YouTube recommendations"
+            >
+              <input
+                type="checkbox"
+                checked={englishOnly}
+                onChange={(e) => onToggleEnglishOnly?.(e.target.checked)}
+              />
+              <span>English only</span>
+            </label>
+            <button
+              type="button"
+              className="youtube-shelf-btn"
+              onClick={handleRefreshCurrentTab}
+              disabled={tailoredLoading || feedLoading || isLoading}
+              title="Shuffle and load a fresh randomized batch of videos"
+            >
+              {tailoredLoading || feedLoading || isLoading ? "Shuffling..." : "🎲 Shuffle Feed"}
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Active Playlist Queue Bar */}
       <ActivePlaylistBar
-        activePlaylist={activePlaylist}
+        activePlaylist={
+          activePlaylist && !activePlaylist.isImplicitQueue && !activePlaylist.isShortsFeed
+            ? activePlaylist
+            : null
+        }
         currentVideoId={currentVideoId}
         isShuffled={isPlaylistShuffled}
         onToggleShuffle={onTogglePlaylistShuffle}
@@ -1219,8 +1721,8 @@ export default function YouTubePage({
           <h2 className="youtube-hero-title">YouTube WebCodecs Streamer</h2>
         </div>
         <p className="youtube-hero-desc">
-          Paste any YouTube link, search anything, or spin the randomizer for unexpected rabbit holes.
-          All streams are decoded via WebCodecs onto a canvas so video never pauses while driving.
+          Tailored to your interests and freshly randomized on every visit. Paste any YouTube link,
+          search anything, or spin the randomizer — all streams decode via WebCodecs onto a canvas.
         </p>
 
         <form onSubmit={handleSubmit} className="youtube-input-wrap">
@@ -1296,14 +1798,16 @@ export default function YouTubePage({
           </div>
         </form>
 
-        {/* Randomized Creative Suggested Searches */}
+        {/* Randomized Personalized & Creative Suggested Searches */}
         <div className="youtube-chips-row">
-          <span className="youtube-chip-label">Wild ideas:</span>
+          <span className="youtube-chip-label">
+            {tailoredMeta.tailored ? "For you:" : "Wild ideas:"}
+          </span>
           {suggestedTopics.map((topic) => (
             <button
               key={topic}
               type="button"
-              className={`youtube-chip ${activeSearchQuery.toLowerCase() === topic.toLowerCase() ? "active" : ""
+              className={`youtube-chip ${activeTab === "explore" && activeSearchQuery.toLowerCase() === topic.toLowerCase() ? "active" : ""
                 }`}
               onClick={() => handleChipClick(topic)}
             >
@@ -1314,7 +1818,7 @@ export default function YouTubePage({
             type="button"
             className="youtube-chip youtube-chip-shuffle"
             onClick={handleShuffleSuggestions}
-            title="Deal a fresh batch of random search ideas"
+            title="Deal a fresh batch of tailored & random search ideas"
           >
             ↻ Shuffle ideas
           </button>
@@ -1407,7 +1911,9 @@ export default function YouTubePage({
                     item={item}
                     isPlaying={currentVideoId === videoId}
                     isFav={Boolean(favorites[videoId])}
-                    onSelect={handleCardClick}
+                    onSelect={(selected) =>
+                      handleCardClick(selected, savedYouTubeItems, "Saved YouTube Videos")
+                    }
                     onToggleFavorite={handleToggleFavoriteItem}
                     onAddToPlaylist={setPlaylistPickerVideo}
                   />
@@ -1686,7 +2192,9 @@ export default function YouTubePage({
                     showSourceBadge
                     isPlaying={currentVideoId === videoId}
                     isFav={Boolean(favorites[videoId])}
-                    onSelect={handleCardClick}
+                    onSelect={(selected) =>
+                      handleCardClick(selected, filteredRecentVideos, "YouTube Watch History")
+                    }
                     onToggleFavorite={handleToggleFavoriteItem}
                     onAddToPlaylist={setPlaylistPickerVideo}
                     onRemove={onRemoveYouTubeHistoryItem}
@@ -1698,9 +2206,82 @@ export default function YouTubePage({
         </section>
       )}
 
-      {/* EXPLORE, SUBSCRIPTIONS, LIKED TABS */}
-      {(activeTab === "explore" || isPersonalTab) && (
+      {/* FOR YOU, EXPLORE, SUBSCRIPTIONS, LIKED TABS */}
+      {(activeTab === "forYou" || activeTab === "explore" || isPersonalTab) && (
         <>
+          {/* Tailoring status bar for "For You" tab */}
+          {isForYouTab && hasTailoredFeed && (
+            <div className="youtube-tailored-bar">
+              <div className="youtube-tailored-info">
+                <span className="youtube-tailored-badge">✨ {tailoredSourceLabel}</span>
+                {(tailoredMeta.seedCreators.length > 0 || tailoredMeta.seedTopics.length > 0) && (
+                  <span className="youtube-tailored-signals">
+                    {[
+                      tailoredMeta.seedCreators.length > 0
+                        ? `Creators: ${tailoredMeta.seedCreators.slice(0, 4).join(", ")}`
+                        : "",
+                      tailoredMeta.seedTopics.length > 0
+                        ? `Topics: ${tailoredMeta.seedTopics.slice(0, 4).join(", ")}`
+                        : ""
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </span>
+                )}
+              </div>
+              <div className="youtube-tailored-actions">
+                <button
+                  type="button"
+                  className="youtube-shelf-btn"
+                  onClick={() =>
+                    loadTailoredFeed({ refresh: true, hydrateDiscoveryShelves: true })
+                  }
+                  disabled={tailoredLoading}
+                >
+                  {tailoredLoading ? "Shuffling..." : "🎲 Shuffle & Refresh"}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Helpful personalization hint when For You has no user signals yet */}
+          {showForYouSignInHint && (
+            <div className="youtube-auth-prompt-card">
+              <div className="youtube-auth-prompt-header">
+                <span>✨</span>
+                <span>Personalize your YouTube feed</span>
+              </div>
+              <p className="youtube-auth-prompt-desc">
+                {auth?.configured === false
+                  ? "Watch videos, search topics, or sync your YouTube watch history to tailor this page to your interests. Showing a fresh randomized mix below:"
+                  : "Sign in with Google or sync your YouTube watch history to tailor this page to your subscriptions, likes & interests. Showing a fresh randomized mix below:"}
+              </p>
+              <div className="youtube-auth-actions-row">
+                {auth?.configured !== false && (
+                  <a href={getGoogleLoginUrl("youtube")} className="youtube-google-login-btn">
+                    <svg width="18" height="18" viewBox="0 0 24 24">
+                      <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" />
+                      <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z" />
+                      <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z" />
+                      <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z" />
+                    </svg>
+                    Sign in with Google
+                  </a>
+                )}
+                <button
+                  type="button"
+                  className="youtube-action-btn"
+                  onClick={() => {
+                    setActiveTab("recent");
+                    setHistorySyncOpen(true);
+                  }}
+                >
+                  Sync Watch History
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Fallback & Prompt Card when personal tab is selected but unauthenticated or failing */}
           {showFallbackToExplore && (
             <div className="youtube-auth-prompt-card">
@@ -1739,9 +2320,9 @@ export default function YouTubePage({
                 <button
                   type="button"
                   className="youtube-action-btn"
-                  onClick={() => setActiveTab("explore")}
+                  onClick={() => setActiveTab("forYou")}
                 >
-                  Back to Explore
+                  Back to For You
                 </button>
               </div>
             </div>
@@ -1781,9 +2362,9 @@ export default function YouTubePage({
             </section>
           )}
 
-          {/* Section: Active Search Results / Personal Feed */}
+          {/* Section: Active Tailored Feed / Search Results / Personal Feed */}
           <section className="youtube-section-block" ref={resultsSectionRef}>
-            {!hasPersonalFeed && (
+            {!hasPersonalFeed && !hasTailoredFeed && (
               <div className="youtube-section-header">
                 <div className="youtube-results-heading">
                   <div className="youtube-results-title-row">
@@ -1794,7 +2375,7 @@ export default function YouTubePage({
                       <span className="youtube-context-badge">{searchContextLabel}</span>
                     )}
                   </div>
-                  {!isLoading && displayedExploreOrFeed.length > 0 && (
+                  {!isFeedBusy && displayedExploreOrFeed.length > 0 && (
                     <p className="youtube-section-subtitle">
                       Showing {displayedExploreOrFeed.length} streamable results
                     </p>
@@ -1813,19 +2394,21 @@ export default function YouTubePage({
             )}
 
             {/* Loading states */}
-            {(isLoading || feedLoading) && (
+            {isFeedBusy && (
               <div className="youtube-status-msg">
                 <div className="youtube-spinner" />
                 <p>
-                  {feedLoading
-                    ? "Fetching your YouTube feed & metadata..."
-                    : `Searching YouTube for “${activeSearchQuery}”...`}
+                  {isForYouTab
+                    ? "Tailoring & randomizing your YouTube feed..."
+                    : feedLoading
+                      ? "Fetching your YouTube feed & metadata..."
+                      : `Searching YouTube for “${activeSearchQuery}”...`}
                 </p>
               </div>
             )}
 
             {/* Error state for explore */}
-            {error && !isLoading && !isPersonalTab && (
+            {error && !isFeedBusy && !isPersonalTab && !hasTailoredFeed && (
               <div className="youtube-status-msg">
                 <p style={{ color: "#ff4d4f", marginBottom: "0.75rem" }}>{error}</p>
                 <div style={{ display: "flex", gap: "0.75rem", justifyContent: "center", flexWrap: "wrap" }}>
@@ -1848,33 +2431,44 @@ export default function YouTubePage({
             )}
 
             {/* Empty state */}
-            {!isLoading && !feedLoading && displayedExploreOrFeed.length === 0 && !error && (
+            {!isFeedBusy && displayedExploreOrFeed.length === 0 && !error && (
               <div className="youtube-status-msg">
-                <p>No YouTube videos found. Try rolling a new random search or pasting a direct link.</p>
+                <p>No YouTube videos found. Try shuffling the feed or pasting a direct link.</p>
                 <button
                   type="button"
                   className="youtube-action-btn surprise"
                   style={{ marginTop: "0.75rem" }}
-                  onClick={handleSurpriseMe}
+                  onClick={handleRefreshCurrentTab}
                 >
-                  🎲 Roll Random Search
+                  🎲 Shuffle Feed
                 </button>
               </div>
             )}
 
             {/* Grid of videos */}
-            {!isLoading && !feedLoading && displayedExploreOrFeed.length > 0 && (
+            {!isFeedBusy && displayedExploreOrFeed.length > 0 && (
               <div className="youtube-grid">
                 {displayedExploreOrFeed.map((item) => {
                   const videoId = `yt_${item.id}`;
+                  const feedQueueTitle =
+                    activeTab === "forYou"
+                      ? "For You"
+                      : activeTab === "subscriptions"
+                        ? "Subscriptions"
+                        : activeTab === "liked"
+                          ? "Liked Videos"
+                          : activeSearchQuery || "Explore";
                   return (
                     <VideoCard
                       key={item.id}
                       item={item}
                       isPlaying={currentVideoId === videoId}
                       isFav={Boolean(favorites[videoId])}
-                      onSelect={handleCardClick}
+                      onSelect={(selected) =>
+                        handleCardClick(selected, displayedExploreOrFeed, feedQueueTitle)
+                      }
                       onToggleFavorite={handleToggleFavoriteItem}
+                      onAddToPlaylist={setPlaylistPickerVideo}
                     />
                   );
                 })}
@@ -1882,8 +2476,8 @@ export default function YouTubePage({
             )}
           </section>
 
-          {/* Section: Recently Watched Shelf (on Explore tab when user has watched YouTube videos) */}
-          {activeTab === "explore" && recentVideos.length > 0 && (
+          {/* Section: Recently Watched Shelf (on For You & Explore tabs when user has watched YouTube videos) */}
+          {(activeTab === "forYou" || activeTab === "explore") && recentVideos.length > 0 && (
             <section className="youtube-shelf" style={{ "--shelf-accent": "var(--accent)" }}>
               <div className="youtube-shelf-header">
                 <div className="youtube-shelf-heading">
@@ -1927,8 +2521,11 @@ export default function YouTubePage({
                       compact
                       isPlaying={currentVideoId === videoId}
                       isFav={Boolean(favorites[videoId])}
-                      onSelect={handleCardClick}
+                      onSelect={(selected) =>
+                        handleCardClick(selected, recentVideos.slice(0, 10), "Jump Back In")
+                      }
                       onToggleFavorite={handleToggleFavoriteItem}
+                      onAddToPlaylist={setPlaylistPickerVideo}
                     />
                   );
                 })}
@@ -1936,8 +2533,8 @@ export default function YouTubePage({
             </section>
           )}
 
-          {/* Sections: Live Themed Discovery Shelves (on Explore tab) */}
-          {activeTab === "explore" && (
+          {/* Sections: Live Tailored & Themed Discovery Shelves (on For You & Explore tabs) */}
+          {(activeTab === "forYou" || activeTab === "explore") && (
             <div className="youtube-shelves-container">
               {shelves.map((shelf) => (
                 <DiscoveryShelf
@@ -1946,7 +2543,13 @@ export default function YouTubePage({
                   state={shelfData[shelf.id]}
                   currentVideoId={currentVideoId}
                   favorites={favorites}
-                  onSelect={handleCardClick}
+                  onSelect={(selected) =>
+                    handleCardClick(
+                      selected,
+                      shelfData[shelf.id]?.items || null,
+                      shelf.title || "YouTube"
+                    )
+                  }
                   onToggleFavorite={handleToggleFavoriteItem}
                   onAddToPlaylist={setPlaylistPickerVideo}
                   onReroll={handleRerollShelf}

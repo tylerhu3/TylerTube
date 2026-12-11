@@ -1,4 +1,6 @@
 // YouTube Feed Engine: fetches subscriptions, uploads, and liked videos using YouTube Data API v3.
+import { filterEnglishVideos, isLikelyEnglishText } from "./youtube-language.js";
+
 const feedCache = new Map();
 const FEED_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 
@@ -98,88 +100,361 @@ export async function fetchPlaylistRecentVideos(accessToken, playlistId, maxResu
     .filter(Boolean);
 }
 
-export async function fetchUserSubscriptionsFeed(accessToken, { userId = "user", limit = 36 } = {}) {
+export async function fetchUserSubscriptionsFeed(
+  accessToken,
+  {
+    userId = "user",
+    limit = 36,
+    forceRefresh = false,
+    shuffle = false,
+    excludeIds = [],
+    englishOnly = false,
+    rng = Math.random
+  } = {}
+) {
   const cacheKey = `feed:${userId}`;
-  const cached = getCached(cacheKey);
-  if (cached) return cached;
-
-  // 1. Fetch channels the user is subscribed to
-  const subs = await fetchUserSubscriptions(accessToken, 50);
-  if (subs.length === 0) {
-    const emptyResult = { items: [], subscriptionsCount: 0 };
-    setCached(cacheKey, emptyResult);
-    return emptyResult;
-  }
-
-  const channelIds = subs.map((s) => s.channelId);
-  // 2. Fetch upload playlist IDs
-  const uploadsMap = await fetchChannelsUploadPlaylistIds(accessToken, channelIds);
-
-  // 3. To stay well within YouTube quota (1 unit per playlist call), query top 12 channels for latest uploads
-  const uploadPlaylists = [];
-  for (const [chId, upId] of uploadsMap.entries()) {
-    if (uploadPlaylists.length < 12) {
-      uploadPlaylists.push(upId);
-    }
-  }
-
-  // Fetch playlist items concurrently
-  const nestedResults = await Promise.all(
-    uploadPlaylists.map((plId) => fetchPlaylistRecentVideos(accessToken, plId, 4))
+  const excludeSet = new Set(
+    (Array.isArray(excludeIds) ? excludeIds : [])
+      .map((id) => String(id || "").trim())
+      .filter(Boolean)
   );
 
-  const allVideos = nestedResults.flat();
-  // Sort reverse chronological
-  allVideos.sort((a, b) => new Date(b.publishedAt).getTime() - new Date(a.publishedAt).getTime());
+  let baseResult = !forceRefresh ? getCached(cacheKey) : null;
 
-  const items = allVideos.slice(0, limit);
-  const result = { items, subscriptionsCount: subs.length };
-  setCached(cacheKey, result);
-  return result;
-}
+  if (!baseResult) {
+    // 1. Fetch channels the user is subscribed to
+    const subs = await fetchUserSubscriptions(accessToken, 50);
+    if (subs.length === 0) {
+      const emptyResult = { items: [], subscriptionsCount: 0, seedCreators: [] };
+      setCached(cacheKey, emptyResult);
+      return emptyResult;
+    }
 
-export async function fetchUserLikedVideos(accessToken, { userId = "user", limit = 40 } = {}) {
-  const cacheKey = `liked:${userId}`;
-  const cached = getCached(cacheKey);
-  if (cached) return cached;
+    // Rotate channel sampling when refreshing or shuffling so all subscriptions get coverage
+    const rotatedSubs = forceRefresh || shuffle ? shuffleItems(subs, rng) : subs;
+    const channelIds = rotatedSubs.map((s) => s.channelId);
+    // 2. Fetch upload playlist IDs
+    const uploadsMap = await fetchChannelsUploadPlaylistIds(accessToken, channelIds);
 
-  const url = `https://www.googleapis.com/youtube/v3/playlistItems?part=snippet&playlistId=LL&maxResults=${Math.min(50, limit)}`;
-  const res = await fetch(url, {
-    headers: { Authorization: `Bearer ${accessToken}` }
-  });
+    // 3. Query up to 16 subscribed channels for latest uploads (1 quota unit per playlist call)
+    const uploadPlaylists = [];
+    for (const chId of channelIds) {
+      const upId = uploadsMap.get(chId);
+      if (upId && uploadPlaylists.length < 16) {
+        uploadPlaylists.push(upId);
+      }
+    }
 
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`YouTube API liked videos request failed (${res.status}): ${errText}`);
+    // Fetch playlist items concurrently
+    const nestedResults = await Promise.all(
+      uploadPlaylists.map((plId) => fetchPlaylistRecentVideos(accessToken, plId, 4))
+    );
+
+    const byId = new Map();
+    for (const video of nestedResults.flat()) {
+      if (video?.id && !byId.has(video.id)) {
+        byId.set(video.id, video);
+      }
+    }
+    const allVideos = Array.from(byId.values());
+
+    // Sort reverse chronological
+    allVideos.sort((a, b) => new Date(b.publishedAt).getTime() - new Date(a.publishedAt).getTime());
+
+    // Enrich top 50 candidates with duration and viewCount (1 quota unit)
+    const detailsMap = await fetchVideosDetails(
+      accessToken,
+      allVideos.slice(0, 50).map((v) => v.id)
+    ).catch(() => new Map());
+
+    const enriched = allVideos.map((video) => {
+      const details = detailsMap.get(video.id);
+      return {
+        ...video,
+        duration: details?.duration ?? video.duration ?? 0,
+        viewCount: details?.viewCount ?? video.viewCount ?? 0,
+        defaultLanguage: details?.defaultLanguage || video.defaultLanguage || "",
+        defaultAudioLanguage: details?.defaultAudioLanguage || video.defaultAudioLanguage || "",
+        feedSource: "subscription"
+      };
+    });
+
+    baseResult = {
+      items: enriched,
+      subscriptionsCount: subs.length,
+      seedCreators: rotatedSubs.slice(0, 16).map((s) => s.title).filter(Boolean)
+    };
+    setCached(cacheKey, baseResult);
   }
 
-  const data = await res.json();
-  const items = (data.items || [])
-    .map((item) => {
-      const videoId = item.snippet?.resourceId?.videoId;
-      if (!videoId) return null;
-      const thumbs = item.snippet.thumbnails || {};
-      const bestThumb =
-        thumbs.maxres?.url ||
-        thumbs.high?.url ||
-        thumbs.medium?.url ||
-        thumbs.default?.url ||
-        `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+  let ordered = englishOnly ? filterEnglishVideos(baseResult.items) : [...baseResult.items];
+  if (shuffle || excludeSet.size > 0) {
+    const deprioritized = deprioritizeExcluded(ordered, excludeSet);
+    const freshCount = deprioritized.filter((item) => !excludeSet.has(item.id)).length;
+    const freshSlice = shuffle ? shuffleItems(deprioritized.slice(0, freshCount), rng) : deprioritized.slice(0, freshCount);
+    const seenSlice = shuffle ? shuffleItems(deprioritized.slice(freshCount), rng) : deprioritized.slice(freshCount);
+    ordered = [...freshSlice, ...seenSlice];
+  }
+
+  return {
+    ...baseResult,
+    seedCreators: englishOnly
+      ? baseResult.seedCreators.filter((c) => isLikelyEnglishText(c))
+      : baseResult.seedCreators,
+    items: ordered.slice(0, limit)
+  };
+}
+
+export async function fetchUserLikedVideos(
+  accessToken,
+  {
+    userId = "user",
+    limit = 40,
+    forceRefresh = false,
+    shuffle = false,
+    excludeIds = [],
+    englishOnly = false,
+    rng = Math.random
+  } = {}
+) {
+  const cacheKey = `liked:${userId}`;
+  const excludeSet = new Set(
+    (Array.isArray(excludeIds) ? excludeIds : [])
+      .map((id) => String(id || "").trim())
+      .filter(Boolean)
+  );
+
+  let baseResult = !forceRefresh ? getCached(cacheKey) : null;
+
+  if (!baseResult) {
+    const url = `https://www.googleapis.com/youtube/v3/playlistItems?part=snippet&playlistId=LL&maxResults=${Math.min(50, Math.max(40, limit))}`;
+    const res = await fetch(url, {
+      headers: { Authorization: `Bearer ${accessToken}` }
+    });
+
+    if (!res.ok) {
+      const errText = await res.text();
+      throw new Error(`YouTube API liked videos request failed (${res.status}): ${errText}`);
+    }
+
+    const data = await res.json();
+    const rawItems = (data.items || [])
+      .map((item) => {
+        const videoId = item.snippet?.resourceId?.videoId;
+        if (!videoId) return null;
+        const thumbs = item.snippet.thumbnails || {};
+        const bestThumb =
+          thumbs.maxres?.url ||
+          thumbs.high?.url ||
+          thumbs.medium?.url ||
+          thumbs.default?.url ||
+          `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+
+        return {
+          id: videoId,
+          title: item.snippet.title || "Untitled",
+          author: item.snippet.videoOwnerChannelTitle || item.snippet.channelTitle || "YouTube Channel",
+          channelId: item.snippet.videoOwnerChannelId || item.snippet.channelId,
+          publishedAt: item.snippet.publishedAt || "",
+          thumbnail: bestThumb,
+          feedSource: "liked"
+        };
+      })
+      .filter(Boolean);
+
+    const detailsMap = await fetchVideosDetails(
+      accessToken,
+      rawItems.slice(0, 50).map((v) => v.id)
+    ).catch(() => new Map());
+
+    const items = rawItems.map((video) => {
+      const details = detailsMap.get(video.id);
+      return {
+        ...video,
+        duration: details?.duration ?? 0,
+        viewCount: details?.viewCount ?? 0,
+        defaultLanguage: details?.defaultLanguage || "",
+        defaultAudioLanguage: details?.defaultAudioLanguage || ""
+      };
+    });
+
+    baseResult = { items };
+    setCached(cacheKey, baseResult);
+  }
+
+  let ordered = englishOnly ? filterEnglishVideos(baseResult.items) : [...baseResult.items];
+  if (shuffle || excludeSet.size > 0) {
+    const deprioritized = deprioritizeExcluded(ordered, excludeSet);
+    const freshCount = deprioritized.filter((item) => !excludeSet.has(item.id)).length;
+    const freshSlice = shuffle ? shuffleItems(deprioritized.slice(0, freshCount), rng) : deprioritized.slice(0, freshCount);
+    const seenSlice = shuffle ? shuffleItems(deprioritized.slice(freshCount), rng) : deprioritized.slice(freshCount);
+    ordered = [...freshSlice, ...seenSlice];
+  }
+
+  return { items: ordered.slice(0, limit) };
+}
+
+export async function fetchUserHomeFeed(
+  accessToken,
+  {
+    userId = "user",
+    limit = 30,
+    forceRefresh = false,
+    excludeIds = [],
+    shuffle = true,
+    englishOnly = false,
+    rng = Math.random
+  } = {}
+) {
+  const cacheKey = `home_feed:${userId}`;
+  const excludeSet = new Set(
+    (Array.isArray(excludeIds) ? excludeIds : [])
+      .map((id) => String(id || "").trim())
+      .filter(Boolean)
+  );
+
+  let baseResult = !forceRefresh ? getCached(cacheKey) : null;
+
+  if (!baseResult) {
+    const [subsRes, likedRes] = await Promise.allSettled([
+      fetchUserSubscriptions(accessToken, 50),
+      fetchUserLikedVideos(accessToken, { userId, limit: 40, forceRefresh })
+    ]);
+
+    const subs = subsRes.status === "fulfilled" && Array.isArray(subsRes.value) ? subsRes.value : [];
+    const likedItems =
+      likedRes.status === "fulfilled" && Array.isArray(likedRes.value?.items)
+        ? likedRes.value.items
+        : [];
+
+    // Sample a randomized slice of subscribed channels so every refresh explores the full sub list
+    const rotatedSubs = shuffleItems(subs, rng);
+    const sampledChannelIds = rotatedSubs.slice(0, 16).map((s) => s.channelId);
+
+    let subVideos = [];
+    if (sampledChannelIds.length > 0) {
+      const uploadsMap = await fetchChannelsUploadPlaylistIds(accessToken, sampledChannelIds).catch(
+        () => new Map()
+      );
+      const uploadPlaylists = sampledChannelIds
+        .map((chId) => uploadsMap.get(chId))
+        .filter(Boolean)
+        .slice(0, 16);
+
+      const nested = await Promise.all(
+        uploadPlaylists.map((plId) =>
+          fetchPlaylistRecentVideos(accessToken, plId, 5).catch(() => [])
+        )
+      );
+      subVideos = nested.flat();
+    }
+
+    const byId = new Map();
+    for (const item of subVideos) {
+      if (!item?.id || byId.has(item.id)) continue;
+      byId.set(item.id, { ...item, feedSource: "subscription" });
+    }
+
+    const candidates = Array.from(byId.values());
+    const detailsMap = await fetchVideosDetails(
+      accessToken,
+      candidates.slice(0, 50).map((v) => v.id)
+    ).catch(() => new Map());
+
+    const enriched = candidates.map((item) => {
+      const details = detailsMap.get(item.id);
+      const duration = details?.duration ?? item.duration ?? 0;
+      const viewCount = details?.viewCount ?? item.viewCount ?? 0;
+      const titleLower = String(item.title || "").toLowerCase();
+      const looksShort =
+        (duration > 0 && duration <= 62) ||
+        titleLower.includes("#short") ||
+        titleLower.includes("#shorts");
 
       return {
-        id: videoId,
-        title: item.snippet.title || "Untitled",
-        author: item.snippet.channelTitle || "YouTube Channel",
-        channelId: item.snippet.channelId,
-        publishedAt: item.snippet.publishedAt || "",
-        thumbnail: bestThumb
+        ...item,
+        duration,
+        viewCount,
+        defaultLanguage: details?.defaultLanguage || item.defaultLanguage || "",
+        defaultAudioLanguage: details?.defaultAudioLanguage || item.defaultAudioLanguage || "",
+        looksShort
       };
-    })
-    .filter(Boolean);
+    });
 
-  const result = { items };
-  setCached(cacheKey, result);
-  return result;
+    // Prioritize regular full-length videos on the main YouTube page, keeping Shorts as fallback
+    const regularVideos = enriched.filter((v) => !v.looksShort);
+    const fallbackShorts = enriched.filter((v) => v.looksShort);
+    const pool = (regularVideos.length >= 8 ? regularVideos : [...regularVideos, ...fallbackShorts]).map(
+      ({ looksShort, ...rest }) => rest
+    );
+
+    // Collect distinct creators & titles from subscriptions and liked videos to power interest tailoring
+    const likedCreators = [];
+    const seenCreator = new Set();
+    for (const item of likedItems) {
+      const name = String(item?.author || "").trim();
+      const key = name.toLowerCase();
+      if (!name || key === "youtube" || key === "youtube channel" || seenCreator.has(key)) continue;
+      seenCreator.add(key);
+      likedCreators.push(name);
+    }
+
+    const seedCreators = [];
+    const seenSeed = new Set();
+    for (const name of [...rotatedSubs.map((s) => s.title), ...likedCreators]) {
+      const clean = String(name || "").trim();
+      const key = clean.toLowerCase();
+      if (!clean || key === "youtube" || key === "youtube channel" || seenSeed.has(key)) continue;
+      seenSeed.add(key);
+      seedCreators.push(clean);
+    }
+
+    const likedTitles = likedItems
+      .map((item) => String(item?.title || "").trim())
+      .filter(Boolean)
+      .slice(0, 30);
+
+    baseResult = {
+      items: pool,
+      subscriptionsCount: subs.length,
+      likedCount: likedItems.length,
+      seedCreators: seedCreators.slice(0, 24),
+      likedCreators: likedCreators.slice(0, 12),
+      likedTitles
+    };
+    setCached(cacheKey, baseResult);
+  }
+
+  let ordered = englishOnly ? filterEnglishVideos(baseResult.items) : [...baseResult.items];
+  if (shuffle || excludeSet.size > 0) {
+    const deprioritized = deprioritizeExcluded(ordered, excludeSet);
+    const freshCount = deprioritized.filter((item) => !excludeSet.has(item.id)).length;
+    const freshSlice = shuffle
+      ? shuffleItems(deprioritized.slice(0, freshCount), rng)
+      : deprioritized.slice(0, freshCount);
+    const seenSlice = shuffle
+      ? shuffleItems(deprioritized.slice(freshCount), rng)
+      : deprioritized.slice(freshCount);
+    ordered = [...freshSlice, ...seenSlice];
+  }
+
+  const filteredSeedCreators = englishOnly
+    ? baseResult.seedCreators.filter((c) => isLikelyEnglishText(c))
+    : baseResult.seedCreators;
+  const filteredLikedCreators = englishOnly
+    ? baseResult.likedCreators.filter((c) => isLikelyEnglishText(c))
+    : baseResult.likedCreators;
+  const filteredLikedTitles = englishOnly
+    ? baseResult.likedTitles.filter((t) => isLikelyEnglishText(t))
+    : baseResult.likedTitles;
+
+  return {
+    ...baseResult,
+    seedCreators: shuffle ? shuffleItems(filteredSeedCreators, rng) : filteredSeedCreators,
+    likedCreators: filteredLikedCreators,
+    likedTitles: filteredLikedTitles,
+    items: ordered.slice(0, limit)
+  };
 }
 
 export function parseIso8601Duration(iso) {
@@ -204,7 +479,7 @@ export async function fetchVideosDetails(accessToken, videoIds, { fetchFn = fetc
   const uniqueIds = Array.from(new Set((videoIds || []).filter(Boolean))).slice(0, 50);
   if (uniqueIds.length === 0) return new Map();
 
-  const url = `https://www.googleapis.com/youtube/v3/videos?part=contentDetails,statistics&id=${uniqueIds.join(",")}`;
+  const url = `https://www.googleapis.com/youtube/v3/videos?part=snippet,contentDetails,statistics&id=${uniqueIds.join(",")}`;
   const res = await fetchFn(url, {
     headers: { Authorization: `Bearer ${accessToken}` }
   });
@@ -219,139 +494,201 @@ export async function fetchVideosDetails(accessToken, videoIds, { fetchFn = fetc
     if (!item?.id) continue;
     map.set(item.id, {
       duration: parseIso8601Duration(item.contentDetails?.duration || ""),
-      viewCount: Number(item.statistics?.viewCount) || 0
+      viewCount: Number(item.statistics?.viewCount) || 0,
+      defaultLanguage: item.snippet?.defaultLanguage || "",
+      defaultAudioLanguage: item.snippet?.defaultAudioLanguage || ""
     });
   }
   return map;
 }
 
-export async function fetchUserShortsFeed(accessToken, { userId = "user", limit = 30 } = {}) {
+function shuffleItems(items, rng = Math.random) {
+  const copy = [...items];
+  for (let i = copy.length - 1; i > 0; i--) {
+    const r = Number(rng());
+    const clamped = Number.isFinite(r) ? Math.max(0, Math.min(0.999999, r)) : 0;
+    const j = Math.floor(clamped * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy;
+}
+
+function deprioritizeExcluded(items, excludeSet) {
+  if (!excludeSet || excludeSet.size === 0) return items;
+  const fresh = [];
+  const seen = [];
+  for (const item of items) {
+    if (excludeSet.has(item.id)) seen.push(item);
+    else fresh.push(item);
+  }
+  return [...fresh, ...seen];
+}
+
+export async function fetchUserShortsFeed(
+  accessToken,
+  {
+    userId = "user",
+    limit = 30,
+    forceRefresh = false,
+    excludeIds = [],
+    shuffle = false,
+    englishOnly = false,
+    rng = Math.random
+  } = {}
+) {
   const cacheKey = `shorts_feed:${userId}`;
-  const cached = getCached(cacheKey);
-  if (cached) return cached;
+  const excludeSet = new Set(
+    (Array.isArray(excludeIds) ? excludeIds : [])
+      .map((id) => String(id || "").trim())
+      .filter(Boolean)
+  );
 
-  // 1. Fetch subscriptions + recent uploads + liked videos in parallel
-  const [subsRes, feedRes, likedRes] = await Promise.allSettled([
-    fetchUserSubscriptions(accessToken, 50),
-    fetchUserSubscriptionsFeed(accessToken, { userId, limit: 36 }),
-    fetchUserLikedVideos(accessToken, { userId, limit: 30 })
-  ]);
+  let baseResult = !forceRefresh ? getCached(cacheKey) : null;
 
-  const subs = subsRes.status === "fulfilled" && Array.isArray(subsRes.value) ? subsRes.value : [];
-  const seedCreators = subs.slice(0, 8).map((s) => s.title).filter(Boolean);
+  if (!baseResult) {
+    // 1. Fetch subscriptions + recent uploads + liked videos in parallel
+    const [subsRes, feedRes, likedRes] = await Promise.allSettled([
+      fetchUserSubscriptions(accessToken, 50),
+      fetchUserSubscriptionsFeed(accessToken, { userId, limit: 36 }),
+      fetchUserLikedVideos(accessToken, { userId, limit: 30 })
+    ]);
 
-  // 2. Fetch dedicated channel Shorts playlists (UUSH...) for up to 14 subscribed channels
-  const shortsPlaylistIds = subs
-    .map((s) => channelIdToShortsPlaylistId(s.channelId))
-    .filter(Boolean)
-    .slice(0, 14);
+    const subs = subsRes.status === "fulfilled" && Array.isArray(subsRes.value) ? subsRes.value : [];
+    const rotatedSubs = forceRefresh || shuffle ? shuffleItems(subs, rng) : subs;
+    const seedCreators = rotatedSubs.slice(0, 10).map((s) => s.title).filter(Boolean);
 
-  const uushNested = shortsPlaylistIds.length
-    ? await Promise.all(
-        shortsPlaylistIds.map((plId) =>
-          fetchPlaylistRecentVideos(accessToken, plId, 4).catch(() => [])
+    // 2. Fetch dedicated channel Shorts playlists (UUSH...) for up to 16 subscribed channels
+    const shortsPlaylistIds = rotatedSubs
+      .map((s) => channelIdToShortsPlaylistId(s.channelId))
+      .filter(Boolean)
+      .slice(0, 16);
+
+    const perChannelCount = forceRefresh ? 6 : 5;
+    const uushNested = shortsPlaylistIds.length
+      ? await Promise.all(
+          shortsPlaylistIds.map((plId) =>
+            fetchPlaylistRecentVideos(accessToken, plId, perChannelCount).catch(() => [])
+          )
         )
-      )
-    : [];
+      : [];
 
-  const byId = new Map();
-  const addCandidate = (item, extra = {}) => {
-    if (!item?.id) return;
-    const prev = byId.get(item.id);
-    if (prev) {
-      byId.set(item.id, {
-        ...prev,
-        ...item,
-        fromUush: Boolean(prev.fromUush || extra.fromUush),
-        feedSource: prev.fromUush ? prev.feedSource : extra.feedSource || prev.feedSource
-      });
-    } else {
-      byId.set(item.id, {
-        ...item,
-        fromUush: Boolean(extra.fromUush),
-        feedSource: extra.feedSource || "subscription",
-        isShort: true
-      });
-    }
-  };
-
-  for (const item of uushNested.flat()) {
-    addCandidate(item, { fromUush: true, feedSource: "subscription-short" });
-  }
-  if (likedRes.status === "fulfilled" && Array.isArray(likedRes.value?.items)) {
-    for (const item of likedRes.value.items) {
-      addCandidate(item, { feedSource: "liked" });
-    }
-  }
-  if (feedRes.status === "fulfilled" && Array.isArray(feedRes.value?.items)) {
-    for (const item of feedRes.value.items) {
-      addCandidate(item, { feedSource: "subscription" });
-    }
-  }
-
-  const candidates = Array.from(byId.values());
-
-  // 3. Enrich with real duration & viewCount (1 quota unit for up to 50 videos)
-  const detailsMap = await fetchVideosDetails(
-    accessToken,
-    candidates.map((c) => c.id)
-  ).catch(() => new Map());
-
-  const enriched = candidates.map((item) => {
-    const details = detailsMap.get(item.id);
-    const duration = details?.duration ?? item.duration ?? 0;
-    const viewCount = details?.viewCount ?? item.viewCount ?? 0;
-    const titleLower = (item.title || "").toLowerCase();
-    const titleLooksShort = titleLower.includes("#short") || titleLower.includes("shorts");
-    const isConfirmedShort =
-      item.fromUush || (duration > 0 && duration <= 180) || titleLooksShort;
-
-    return {
-      id: item.id,
-      title: item.title,
-      author: item.author,
-      channelId: item.channelId,
-      publishedAt: item.publishedAt,
-      thumbnail: item.thumbnail,
-      duration,
-      viewCount,
-      feedSource: item.feedSource,
-      fromUush: item.fromUush,
-      isConfirmedShort,
-      isShort: true
+    const byId = new Map();
+    const addCandidate = (item, extra = {}) => {
+      if (!item?.id) return;
+      const prev = byId.get(item.id);
+      if (prev) {
+        byId.set(item.id, {
+          ...prev,
+          ...item,
+          fromUush: Boolean(prev.fromUush || extra.fromUush),
+          feedSource: prev.fromUush ? prev.feedSource : extra.feedSource || prev.feedSource
+        });
+      } else {
+        byId.set(item.id, {
+          ...item,
+          fromUush: Boolean(extra.fromUush),
+          feedSource: extra.feedSource || "subscription",
+          isShort: true
+        });
+      }
     };
-  });
 
-  // Sort: confirmed Shorts (<= 65s & UUSH first), then by publishedAt descending
-  const trueShorts = enriched
-    .filter((item) => item.isConfirmedShort)
-    .sort((a, b) => {
-      const aClassic = a.fromUush || (a.duration > 0 && a.duration <= 65) ? 1 : 0;
-      const bClassic = b.fromUush || (b.duration > 0 && b.duration <= 65) ? 1 : 0;
-      if (bClassic !== aClassic) return bClassic - aClassic;
-      return (new Date(b.publishedAt).getTime() || 0) - (new Date(a.publishedAt).getTime() || 0);
+    for (const item of uushNested.flat()) {
+      addCandidate(item, { fromUush: true, feedSource: "subscription-short" });
+    }
+    if (likedRes.status === "fulfilled" && Array.isArray(likedRes.value?.items)) {
+      for (const item of likedRes.value.items) {
+        addCandidate(item, { feedSource: "liked" });
+      }
+    }
+    if (feedRes.status === "fulfilled" && Array.isArray(feedRes.value?.items)) {
+      for (const item of feedRes.value.items) {
+        addCandidate(item, { feedSource: "subscription" });
+      }
+    }
+
+    const candidates = Array.from(byId.values());
+
+    // 3. Enrich with real duration & viewCount (1 quota unit for up to 50 videos)
+    const detailsMap = await fetchVideosDetails(
+      accessToken,
+      candidates.map((c) => c.id)
+    ).catch(() => new Map());
+
+    const enriched = candidates.map((item) => {
+      const details = detailsMap.get(item.id);
+      const duration = details?.duration ?? item.duration ?? 0;
+      const viewCount = details?.viewCount ?? item.viewCount ?? 0;
+      const titleLower = (item.title || "").toLowerCase();
+      const titleLooksShort = titleLower.includes("#short") || titleLower.includes("shorts");
+      const isConfirmedShort =
+        item.fromUush || (duration > 0 && duration <= 180) || titleLooksShort;
+
+      return {
+        id: item.id,
+        title: item.title,
+        author: item.author,
+        channelId: item.channelId,
+        publishedAt: item.publishedAt,
+        thumbnail: item.thumbnail,
+        duration,
+        viewCount,
+        defaultLanguage: details?.defaultLanguage || item.defaultLanguage || "",
+        defaultAudioLanguage: details?.defaultAudioLanguage || item.defaultAudioLanguage || "",
+        feedSource: item.feedSource,
+        fromUush: item.fromUush,
+        isConfirmedShort,
+        isShort: true
+      };
     });
 
-  // Only fall back to non-short items if user has almost no Shorts at all
-  const finalList =
-    trueShorts.length >= 6
-      ? trueShorts.slice(0, limit)
-      : [
-          ...trueShorts,
-          ...enriched
-            .filter((item) => !item.isConfirmedShort)
-            .sort((a, b) => (a.duration || 9999) - (b.duration || 9999))
-        ].slice(0, limit);
+    // Sort: confirmed Shorts (<= 65s & UUSH first), then by publishedAt descending
+    const trueShorts = enriched
+      .filter((item) => item.isConfirmedShort)
+      .sort((a, b) => {
+        const aClassic = a.fromUush || (a.duration > 0 && a.duration <= 65) ? 1 : 0;
+        const bClassic = b.fromUush || (b.duration > 0 && b.duration <= 65) ? 1 : 0;
+        if (bClassic !== aClassic) return bClassic - aClassic;
+        return (new Date(b.publishedAt).getTime() || 0) - (new Date(a.publishedAt).getTime() || 0);
+      });
 
-  const items = finalList.map(({ fromUush, isConfirmedShort, ...rest }) => rest);
-  const result = {
-    items,
-    subscriptionsCount: subs.length,
-    confirmedShortsCount: trueShorts.length,
-    seedCreators
+    // Keep full pool cached so refreshes/shuffles can rotate through unseen Shorts
+    const pool =
+      trueShorts.length >= 6
+        ? trueShorts
+        : [
+            ...trueShorts,
+            ...enriched
+              .filter((item) => !item.isConfirmedShort)
+              .sort((a, b) => (a.duration || 9999) - (b.duration || 9999))
+          ];
+
+    baseResult = {
+      items: pool.map(({ fromUush, isConfirmedShort, ...rest }) => rest),
+      subscriptionsCount: subs.length,
+      confirmedShortsCount: trueShorts.length,
+      seedCreators
+    };
+    setCached(cacheKey, baseResult);
+  }
+
+  let ordered = englishOnly ? filterEnglishVideos(baseResult.items) : [...baseResult.items];
+  if (forceRefresh || shuffle || excludeSet.size > 0) {
+    // Shuffle within fresh items and push recently seen Shorts to the back
+    const deprioritized = deprioritizeExcluded(ordered, excludeSet);
+    const freshCount = deprioritized.filter((item) => !excludeSet.has(item.id)).length;
+    const freshSlice = shuffleItems(deprioritized.slice(0, freshCount), rng);
+    const seenSlice = shuffleItems(deprioritized.slice(freshCount), rng);
+    ordered = [...freshSlice, ...seenSlice];
+  }
+
+  return {
+    ...baseResult,
+    seedCreators: englishOnly
+      ? baseResult.seedCreators.filter((c) => isLikelyEnglishText(c))
+      : baseResult.seedCreators,
+    items: ordered.slice(0, limit)
   };
-  setCached(cacheKey, result);
-  return result;
 }
 
 export async function fetchUserPlaylists(accessToken, { userId = "user", limit = 50 } = {}) {

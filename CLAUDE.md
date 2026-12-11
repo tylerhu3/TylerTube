@@ -87,6 +87,7 @@ Internet ─► Netlify (redirect-site/, 302) ─► *.trycloudflare.com quick t
 | `scripts/generate-thumbnails.js` | ffmpeg thumbnail generator (also imported by `server/`) |
 | `scripts/generate-icons.py` | Regenerates favicons in `public/` |
 | `scripts/launchd/` | LaunchAgents: `com.tylertube.drive` (`npm run server`), `com.tylertube.tunnel` (`tunnel-watch.mjs`) |
+| `scripts/restart-server.mjs` | Cross-platform restart for `server/standalone.js` (`npm run server:restart`), verifies `:5180/healthz` and `:8080/api/state` |
 | `scripts/tunnel.mjs`, `tunnel.{mac,win}.mjs`, `tunnel-common.mjs`, `tunnel-watch.mjs`, `deploy-public.mjs`, `deploy-public.{mac,win}.mjs`, `setup-windows.ps1` | OS-dispatched quick-tunnel discovery/start, Netlify redirect push (`redirect-site/`, git submodule with `ignore = all`), auto-rebuild on new videos, `npm run deploy:public`, and resumable Windows PowerShell setup script |
 | `nginx.conf` | Production config (copied to `/opt/homebrew/etc/nginx/`) |
 | `public/videos/`, `public/thumbnails/` | Media, ~51 GB, gitignored. **Never read or list recursively.** |
@@ -101,16 +102,25 @@ Use `grep -n "^/\* " src/styles/<file>.css` to find sections.
 npm run dev          # Vite dev server :5173 (also hosts the stream WS)
 npm run build        # Build to dist/ (also generates missing thumbnails)
 npm run preview      # Serve dist/ with the same middlewares (:4173)
-npm run server       # Production stream server :5180 (Nginx proxies /ws/mpeg1 and /api/ here)
+npm run server         # Production stream server :5180 (Nginx proxies /ws/mpeg1 and /api/ here)
+npm run server:restart # Restart stream server :5180 (Win/macOS/Linux) without touching Nginx/tunnel
 npm run deploy:public  # Build + Nginx + stream server + tunnel + push redirect (-- --dry-run)
 npm run tunnel status  # Quick tunnel(s) for :8080 and the published redirect URL
-npm run thumbnails   # Generate missing thumbnails only
-npm run check        # Static check of all JS/JSX (~0.5 s). Run after every edit.
-npm test             # Unit tests (node:test, ~100 ms)
+npm run thumbnails     # Generate missing thumbnails only
+npm run check          # Static check of all JS/JSX (~0.5 s). Run after every edit.
+npm test               # Unit tests (node:test, ~100 ms)
 node --test tests/server.test.js          # Single test file
-nginx -t && brew services restart nginx   # Reload production after build
-launchctl kickstart -k gui/$(id -u)/com.tylertube.drive   # Restart stream server after server/ changes
+nginx -t && brew services restart nginx   # Reload production Nginx on macOS after build
+C:\nginx\nginx.exe -s reload -p C:\nginx  # Reload production Nginx on Windows after build
+launchctl kickstart -k gui/$(id -u)/com.tylertube.drive   # Restart stream server on macOS LaunchAgent
 ```
+
+### Rerunning the production server (for AI agents)
+
+- **After `server/` changes only (from an AI agent tool runner):** run `npm run server:restart -- --foreground` in **daemon/background mode** (`IsDaemon: true`, and `BypassSandbox: true` on Windows). It stops any old `server/standalone.js` and keeps the new server alive in the foreground so the agent's command runner does not kill detached child processes on exit (otherwise Nginx returns `502 Bad Gateway` on `/api/*` and `/ws/mpeg1`). Then verify `http://127.0.0.1:5180/healthz` and `http://localhost:8080/api/state` in a follow-up check.
+- **After `server/` changes only (from a normal interactive terminal):** run `npm run server:restart` (spawns detached logging to `<tmpdir>/tylertube-drive.log`, waits for `:5180/healthz`, and smoke-tests `:8080/api/state` without touching Nginx or the Cloudflare tunnel).
+- **After `src/` (frontend) changes:** run `npm run build` and reload Nginx (`C:\nginx\nginx.exe -s reload -p C:\nginx` on Windows; `nginx -t && brew services restart nginx` on macOS). If `server/` also changed, restart the stream server too.
+- **Full redeploy (build + Nginx + stream server + tunnel + redirect):** run `npm run deploy:public` (or `npm run deploy:public -- --skip-build` to skip tests/build). Note: on Windows, run from an interactive terminal or start the stream server via daemon mode afterward if your runner cleans up detached children.
 
 No TypeScript or ESLint. Verify with `npm run check && npm test`, then `npm run build`;
 for UI changes also check the page in a browser (desktop and mobile view mode).

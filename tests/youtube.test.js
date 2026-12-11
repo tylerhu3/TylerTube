@@ -9,8 +9,16 @@ import {
   extractUrlExpireMs,
   formatFfmpegHeaders,
   selectYouTubeStreams,
-  extractHistorySeedCreators
+  buildYouTubeFormatSelector,
+  extractHistorySeedCreators,
+  extractInterestSignals,
+  buildTailoredVideoQueries,
+  reorderVideosForFreshness,
+  shuffleShortsList,
+  reorderShortsForFreshness,
+  buildTailoredCreatorQueries
 } from "../server/youtube.js";
+import { pickRandomShortsQuery } from "../src/data/youtubeDiscovery.js";
 import {
   parseIso8601Duration,
   channelIdToShortsPlaylistId
@@ -464,4 +472,557 @@ test("createYouTubeHandler: /api/youtube/prefetch and /api/youtube/shorts/tailor
   const tailoredData = JSON.parse(body);
   assert.equal(tailoredData.tailored, false);
   assert.deepEqual(tailoredData.items, []);
+});
+
+test("Shorts freshness helpers deprioritize seen IDs, shuffle, and vary creator queries", () => {
+  const items = [
+    { id: "aaaaaaaaaaa" },
+    { id: "bbbbbbbbbbb" },
+    { id: "ccccccccccc" },
+    { id: "ddddddddddd" }
+  ];
+
+  // Unseen items must always come before excluded/seen items
+  const reordered = reorderShortsForFreshness(items, {
+    excludeIds: ["aaaaaaaaaaa", "bbbbbbbbbbb"],
+    shuffle: false,
+    limit: 3
+  });
+  assert.deepEqual(
+    reordered.map((x) => x.id),
+    ["ccccccccccc", "ddddddddddd", "aaaaaaaaaaa"]
+  );
+
+  // Shuffling returns all elements without mutating input
+  const shuffled = shuffleShortsList(items, () => 0.1);
+  assert.equal(shuffled.length, 4);
+  assert.deepEqual(items.map((x) => x.id), ["aaaaaaaaaaa", "bbbbbbbbbbb", "ccccccccccc", "ddddddddddd"]);
+
+  // Creator query builder rotates creators and applies modifiers when vary=true
+  const defaultQueries = buildTailoredCreatorQueries(["Veritasium", "Fireship", "MKBHD"], {
+    maxQueries: 2,
+    vary: false
+  });
+  assert.deepEqual(defaultQueries, ["Veritasium shorts", "Fireship shorts"]);
+
+  const variedQueries = buildTailoredCreatorQueries(["Veritasium", "Fireship", "MKBHD"], {
+    maxQueries: 2,
+    vary: true,
+    rng: () => 0.5
+  });
+  assert.equal(variedQueries.length, 2);
+  assert.ok(variedQueries.every((q) => q.includes("shorts")));
+
+  // Random Shorts topic picker excludes previous topic
+  const firstTopic = pickRandomShortsQuery([], () => 0);
+  const nextTopic = pickRandomShortsQuery([firstTopic], () => 0);
+  assert.ok(firstTopic.length > 0);
+  assert.notEqual(nextTopic, firstTopic);
+});
+
+test("extractInterestSignals extracts ranked creators and title/search topics", () => {
+  const history = [
+    { id: "11111111111", title: "Why Are We Obsessed With Replicating Ourselves? | Ghost in the Shell", author: "Sock Sensei" },
+    { id: "22222222222", title: "Ghost in the Shell's Biggest Hypocrite", author: "Sock Sensei" },
+    { id: "33333333333", title: "The Origins of DeepSeek", author: "ColdFusion" },
+    { id: "44444444444", title: "Punta Cana drone flight with the DJI Mini 5 Pro!", author: "DJ Selphi" },
+    { id: "55555555555", title: "Random clip", author: "YouTube" }
+  ];
+
+  const signals = extractInterestSignals(history, {
+    recentSearches: ["tesla fsd review", "https://youtube.com/watch?v=dQw4w9WgXcQ"],
+    likedCreators: ["Veritasium"],
+    likedTitles: ["How Quantum Computers Work | Physics"]
+  });
+
+  assert.equal(signals.creators[0], "Sock Sensei");
+  assert.ok(signals.creators.includes("ColdFusion"));
+  assert.ok(signals.creators.includes("Veritasium"));
+  assert.ok(!signals.creators.includes("YouTube"));
+
+  assert.ok(signals.topics.some((t) => t.toLowerCase().includes("tesla fsd review")));
+  assert.ok(signals.topics.some((t) => t.toLowerCase().includes("ghost in the shell")));
+  assert.ok(!signals.topics.some((t) => t.includes("youtube.com")));
+});
+
+test("buildTailoredVideoQueries and reorderVideosForFreshness vary and deprioritize seen IDs", () => {
+  const queries = buildTailoredVideoQueries({
+    seedCreators: ["ColdFusion", "Sock Sensei"],
+    seedTopics: ["Ghost in the Shell", "DeepSeek"],
+    recentSearches: ["DJI Mini 5 Pro"],
+    maxQueries: 4,
+    vary: true,
+    rng: () => 0.4
+  });
+
+  assert.equal(queries.length, 4);
+  assert.ok(queries.some((q) => q.kind === "creator"));
+  assert.ok(queries.some((q) => q.kind === "topic"));
+  assert.ok(queries.every((q) => !q.query.toLowerCase().includes("shorts")));
+
+  const items = [
+    { id: "aaaaaaaaaaa" },
+    { id: "bbbbbbbbbbb" },
+    { id: "ccccccccccc" },
+    { id: "ddddddddddd" }
+  ];
+  const fresh = reorderVideosForFreshness(items, {
+    excludeIds: ["aaaaaaaaaaa", "bbbbbbbbbbb"],
+    shuffle: false,
+    limit: 3
+  });
+  assert.deepEqual(
+    fresh.map((x) => x.id),
+    ["ccccccccccc", "ddddddddddd", "aaaaaaaaaaa"]
+  );
+});
+
+test("createYouTubeHandler: /api/youtube/tailored combines history & search signals and deprioritizes excluded IDs", async () => {
+  // Without any signals, returns tailored: false
+  const emptyHandler = createYouTubeHandler();
+  let status = 0;
+  let body = "";
+  const makeRes = () => ({
+    writeHead(s) {
+      status = s;
+    },
+    end(b) {
+      body = b;
+    }
+  });
+
+  assert.equal(
+    await emptyHandler({ url: "/api/youtube/tailored?limit=12", method: "GET" }, makeRes()),
+    true
+  );
+  assert.equal(status, 200);
+  const emptyData = JSON.parse(body);
+  assert.equal(emptyData.tailored, false);
+  assert.deepEqual(emptyData.items, []);
+
+  // With watch history and client topics, runs tailored queries and pushes seen IDs behind unseen ones
+  const fakeHistoryStore = {
+    get() {
+      return {
+        items: [
+          { id: "hist0000001", title: "The Origins of DeepSeek", author: "ColdFusion" },
+          { id: "hist0000002", title: "Ghost in the Shell Analysis | Ghost in the Shell", author: "Sock Sensei" }
+        ]
+      };
+    }
+  };
+  const searchedQueries = [];
+  const fakeSearchVideos = async (q) => {
+    searchedQueries.push(q);
+    return {
+      query: q,
+      items: [
+        { id: "seen0000001", title: `${q} Old Video`, author: "ColdFusion", duration: 600 },
+        { id: "fresh000001", title: `${q} Fresh Video 1`, author: "ColdFusion", duration: 720 },
+        { id: "fresh000002", title: `${q} Fresh Video 2`, author: "Sock Sensei", duration: 540 }
+      ]
+    };
+  };
+
+  const tailoredHandler = createYouTubeHandler({
+    historyStore: fakeHistoryStore,
+    searchVideos: fakeSearchVideos
+  });
+
+  assert.equal(
+    await tailoredHandler(
+      {
+        url: "/api/youtube/tailored?limit=10&shuffle=0&exclude=seen0000001&topics=DJI%20Mini%205%20Pro",
+        method: "GET"
+      },
+      makeRes()
+    ),
+    true
+  );
+  assert.equal(status, 200);
+  const data = JSON.parse(body);
+  assert.equal(data.tailored, true);
+  assert.ok(searchedQueries.length >= 2);
+  assert.ok(data.sources.includes("history"));
+  assert.ok(data.sources.includes("searches"));
+  assert.ok(data.seedCreators.includes("ColdFusion"));
+  assert.ok(data.items.length >= 2);
+  // Excluded video must be pushed to the back behind fresh unseen videos
+  assert.notEqual(data.items[0].id, "seen0000001");
+  assert.equal(data.items[data.items.length - 1].id, "seen0000001");
+});
+
+test("createYouTubeHandler: lang=en filters non-English YouTube videos and Shorts recommendations", async () => {
+  const fakeHistoryStore = {
+    get() {
+      return {
+        items: [
+          { id: "histen00001", title: "How Bridges Work", author: "Practical Engineering", duration: 600 },
+          { id: "histhi00002", title: "क्या बात है 😂 #shorts", author: "हिंदी कॉमेडी", duration: 45 }
+        ]
+      };
+    }
+  };
+
+  const searchCalls = [];
+  const fakeSearchVideos = async (q, limit, opts) => {
+    searchCalls.push({ q, opts });
+    return {
+      query: q,
+      items: [
+        { id: "engvid00001", title: "How Suspension Bridges Work", author: "Practical Engineering", duration: 720 },
+        { id: "spnvid00002", title: "¿Por qué los puentes no se caen?", author: "Ingeniería", duration: 600 },
+        { id: "hinshort003", title: "Kya baat hai bhai 😂", author: "Comedy", duration: 400 }
+      ]
+    };
+  };
+
+  const shortsCalls = [];
+  const fakeSearchShorts = async (q, limit, opts) => {
+    shortsCalls.push({ q, opts });
+    return {
+      query: q,
+      items: [
+        { id: "engsht00001", title: "Cool Engineering Fact #shorts", author: "Practical Engineering", duration: 35, isShort: true },
+        { id: "jpnsht00002", title: "すごい実験 #shorts #viral", author: "科学チャンネル", duration: 28, isShort: true },
+        { id: "prtsht00003", title: "Você não vai acreditar nisso #shorts", author: "Curiosidades", duration: 40, isShort: true }
+      ]
+    };
+  };
+
+  const handler = createYouTubeHandler({
+    historyStore: fakeHistoryStore,
+    searchVideos: fakeSearchVideos,
+    searchShorts: fakeSearchShorts
+  });
+
+  let status = 0;
+  let body = "";
+  const makeRes = () => ({
+    writeHead(s) {
+      status = s;
+    },
+    end(b) {
+      body = b;
+    }
+  });
+
+  // 1. /api/youtube/tailored?lang=en filters both seed queries and non-English items
+  assert.equal(
+    await handler({ url: "/api/youtube/tailored?limit=10&shuffle=0&lang=en", method: "GET" }, makeRes()),
+    true
+  );
+  assert.equal(status, 200);
+  const tailoredVideos = JSON.parse(body);
+  assert.equal(tailoredVideos.englishOnly, true);
+  assert.deepEqual(
+    tailoredVideos.items.map((v) => v.id),
+    ["engvid00001"]
+  );
+  assert.ok(searchCalls.every((c) => c.opts.englishOnly === true));
+  assert.ok(tailoredVideos.seedCreators.includes("Practical Engineering"));
+  assert.ok(!tailoredVideos.seedCreators.includes("हिंदी कॉमेडी"));
+
+  // 2. /api/youtube/shorts/tailored?lang=en filters non-English Shorts
+  assert.equal(
+    await handler({ url: "/api/youtube/shorts/tailored?limit=10&lang=en", method: "GET" }, makeRes()),
+    true
+  );
+  assert.equal(status, 200);
+  const tailoredShorts = JSON.parse(body);
+  assert.equal(tailoredShorts.englishOnly, true);
+  assert.deepEqual(
+    tailoredShorts.items.map((v) => v.id),
+    ["engsht00001"]
+  );
+  assert.ok(shortsCalls.every((c) => c.opts.englishOnly === true));
+
+  // 3. Without lang=en, all items are returned unfiltered
+  assert.equal(
+    await handler({ url: "/api/youtube/shorts/tailored?limit=10", method: "GET" }, makeRes()),
+    true
+  );
+  assert.equal(status, 200);
+  const allShorts = JSON.parse(body);
+  assert.equal(allShorts.englishOnly, false);
+  assert.ok(allShorts.items.length >= 3);
+});
+
+test("selectYouTubeStreams: selects English original audio over higher-bitrate dubbed tracks", () => {
+  const video = {
+    protocol: "https",
+    url: "https://cdn/v-vp9-720",
+    vcodec: "vp9",
+    acodec: "none",
+    height: 720,
+    fps: 30,
+    tbr: 1500
+  };
+
+  // Mirrors real multi-language YouTube video (4qykb6jKXdo) where Arabic/Spanish dubs have higher abr
+  const multiLangFormats = [
+    video,
+    {
+      format_id: "251-3",
+      protocol: "https",
+      url: "https://cdn/a-ar",
+      vcodec: "none",
+      acodec: "opus",
+      abr: 146.47,
+      language: "ar",
+      language_preference: -1,
+      format_note: "Arabic, medium"
+    },
+    {
+      format_id: "251-2",
+      protocol: "https",
+      url: "https://cdn/a-es",
+      vcodec: "none",
+      acodec: "opus",
+      abr: 144.68,
+      language: "es-US",
+      language_preference: -1,
+      format_note: "Spanish (US), medium"
+    },
+    {
+      format_id: "251-4",
+      protocol: "https",
+      url: "https://cdn/a-en-orig",
+      vcodec: "none",
+      acodec: "opus",
+      abr: 143.381,
+      language: "en-US",
+      language_preference: 10,
+      format_note: "English (US) original (default), medium"
+    },
+    {
+      format_id: "140-4",
+      protocol: "https",
+      url: "https://cdn/a-en-m4a",
+      vcodec: "none",
+      acodec: "mp4a.40.2",
+      abr: 129.478,
+      language: "en-US",
+      language_preference: 10,
+      format_note: "English (US) original (default), medium"
+    }
+  ];
+
+  const picked = selectYouTubeStreams(multiLangFormats, 720);
+  assert.equal(picked.audioUrl, "https://cdn/a-en-orig");
+  assert.equal(picked.audioLanguage, "en-us");
+
+  // English audio without explicit language_preference still beats higher-bitrate non-English dub
+  const noLangPrefFormats = [
+    video,
+    {
+      format_id: "251-ar",
+      protocol: "https",
+      url: "https://cdn/a-ar-high",
+      vcodec: "none",
+      acodec: "opus",
+      abr: 150,
+      language: "ar",
+      language_preference: -1
+    },
+    {
+      format_id: "251-en",
+      protocol: "https",
+      url: "https://cdn/a-en-plain",
+      vcodec: "none",
+      acodec: "opus",
+      abr: 128,
+      language: "en",
+      language_preference: -1
+    }
+  ];
+  assert.equal(selectYouTubeStreams(noLangPrefFormats, 720).audioUrl, "https://cdn/a-en-plain");
+
+  // English AAC/m4a still beats foreign Opus (language priority > codec priority)
+  const enM4aVsForeignOpus = [
+    video,
+    {
+      format_id: "251-ar",
+      protocol: "https",
+      url: "https://cdn/a-ar-opus",
+      vcodec: "none",
+      acodec: "opus",
+      abr: 150,
+      language: "ar",
+      language_preference: -1
+    },
+    {
+      format_id: "140-en",
+      protocol: "https",
+      url: "https://cdn/a-en-m4a",
+      vcodec: "none",
+      acodec: "mp4a.40.2",
+      abr: 128,
+      language: "en-US",
+      language_preference: 10,
+      format_note: "English (US) original (default), medium"
+    }
+  ];
+  assert.equal(selectYouTubeStreams(enM4aVsForeignOpus, 720).audioUrl, "https://cdn/a-en-m4a");
+});
+
+test("selectYouTubeStreams: avoids descriptive/DRC tracks and handles xtags, native original, and muxed languages", () => {
+  const video = {
+    protocol: "https",
+    url: "https://cdn/v-720",
+    vcodec: "vp9",
+    acodec: "none",
+    height: 720,
+    fps: 30,
+    tbr: 1500
+  };
+
+  // Avoids English descriptive audio and prefers non-DRC over DRC at same language tier
+  const drcAndDescriptive = [
+    video,
+    {
+      format_id: "251-desc",
+      protocol: "https",
+      url: "https://cdn/a-en-desc",
+      vcodec: "none",
+      acodec: "opus",
+      abr: 160,
+      language: "en-US",
+      language_preference: -10,
+      format_note: "English (US) descriptive, medium"
+    },
+    {
+      format_id: "251-drc",
+      protocol: "https",
+      url: "https://cdn/a-en-drc",
+      vcodec: "none",
+      acodec: "opus",
+      abr: 150,
+      language: "en-US",
+      language_preference: 10,
+      format_note: "English (US) original (default), medium, DRC"
+    },
+    {
+      format_id: "251-4",
+      protocol: "https",
+      url: "https://cdn/a-en-normal",
+      vcodec: "none",
+      acodec: "opus",
+      abr: 140,
+      language: "en-US",
+      language_preference: 10,
+      format_note: "English (US) original (default), medium"
+    }
+  ];
+  assert.equal(selectYouTubeStreams(drcAndDescriptive, 720).audioUrl, "https://cdn/a-en-normal");
+
+  // Detects English original via URL xtags even when language field is missing
+  const xtagsOnly = [
+    video,
+    {
+      format_id: "251-0",
+      protocol: "https",
+      url: "https://rr1.googlevideo.com/videoplayback?xtags=acont%3Ddubbed%3Alang%3Des",
+      vcodec: "none",
+      acodec: "opus",
+      abr: 150
+    },
+    {
+      format_id: "251-1",
+      protocol: "https",
+      url: "https://rr1.googlevideo.com/videoplayback?xtags=acont%3Doriginal%3Alang%3Den-US",
+      vcodec: "none",
+      acodec: "opus",
+      abr: 130
+    }
+  ];
+  assert.equal(
+    selectYouTubeStreams(xtagsOnly, 720).audioUrl,
+    "https://rr1.googlevideo.com/videoplayback?xtags=acont%3Doriginal%3Alang%3Den-US"
+  );
+
+  // Non-English video with no English track picks its original/default language over higher-bitrate dub
+  const foreignOnly = [
+    video,
+    {
+      format_id: "251-es",
+      protocol: "https",
+      url: "https://cdn/a-es-dub",
+      vcodec: "none",
+      acodec: "opus",
+      abr: 150,
+      language: "es",
+      language_preference: -1,
+      format_note: "Spanish, medium"
+    },
+    {
+      format_id: "251-ja",
+      protocol: "https",
+      url: "https://cdn/a-ja-orig",
+      vcodec: "none",
+      acodec: "opus",
+      abr: 130,
+      language: "ja",
+      language_preference: 10,
+      format_note: "Japanese original (default), medium"
+    }
+  ];
+  assert.equal(selectYouTubeStreams(foreignOnly, 720).audioUrl, "https://cdn/a-ja-orig");
+
+  // Single-language video where m4a has language:"en" and opus has null still picks opus
+  const singleLangPartialTag = [
+    video,
+    {
+      format_id: "140",
+      protocol: "https",
+      url: "https://cdn/a-m4a",
+      vcodec: "none",
+      acodec: "mp4a.40.2",
+      abr: 128,
+      language: "en",
+      language_preference: -1
+    },
+    {
+      format_id: "251",
+      protocol: "https",
+      url: "https://cdn/a-opus",
+      vcodec: "none",
+      acodec: "opus",
+      abr: 135
+    }
+  ];
+  assert.equal(selectYouTubeStreams(singleLangPartialTag, 720).audioUrl, "https://cdn/a-opus");
+
+  // Muxed formats also prefer English over higher-bitrate / higher-res foreign dub
+  const muxedMultiLang = [
+    {
+      format_id: "18-ar",
+      protocol: "https",
+      url: "https://cdn/m-ar-720",
+      vcodec: "avc1",
+      acodec: "mp4a",
+      height: 720,
+      tbr: 2000,
+      language: "ar",
+      language_preference: -1
+    },
+    {
+      format_id: "18-en",
+      protocol: "https",
+      url: "https://cdn/m-en-360",
+      vcodec: "avc1",
+      acodec: "mp4a",
+      height: 360,
+      tbr: 800,
+      language: "en-US",
+      language_preference: 10,
+      format_note: "English (US) original (default)"
+    }
+  ];
+  assert.equal(selectYouTubeStreams(muxedMultiLang, 720).videoUrl, "https://cdn/m-en-360");
+
+  // Fallback yt-dlp format selector prioritizes non-descriptive English audio
+  const selector = buildYouTubeFormatSelector(720, "en");
+  assert.ok(selector.startsWith("bv*[height<=720]+ba[language^=en][format_note!*=?descriptive]/"));
+  assert.ok(selector.includes("/bv*[height<=720]+ba/"));
 });

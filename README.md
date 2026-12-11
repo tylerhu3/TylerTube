@@ -230,7 +230,7 @@ Copy the `https://xxxx.trycloudflare.com` URL printed in the terminal to stream 
 #### Stable public address (Netlify redirect) + one-command deploy
 
 The quick-tunnel URL changes on every restart, so a Netlify site
-([tylerhu3/RedirectUrl](https://github.com/tylerhu3/RedirectUrl), tracked as a git submodule at
+([tylerhu3/RedirectUrl-TylerTube](https://github.com/tylerhu3/RedirectUrl-TylerTube), tracked as a git submodule at
 `redirect-site/`) 302-redirects to whatever the current one is.
 
 ```bash

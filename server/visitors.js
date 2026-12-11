@@ -246,7 +246,8 @@ export function createVisitorStore(filePath, { now = () => Date.now(), geolocate
       save();
       const pending = locate(visitor);
       inFlight.add(pending);
-      pending.finally(() => inFlight.delete(pending));
+      const cleanup = () => inFlight.delete(pending);
+      pending.then(cleanup, cleanup);
       return visitor;
     },
     // Resolves once every background location lookup started so far is done (tests, shutdown).

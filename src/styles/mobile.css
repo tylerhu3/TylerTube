@@ -17,7 +17,7 @@
     -webkit-backdrop-filter: blur(14px);
     border-top: 1px solid var(--border);
     display: grid;
-    grid-template-columns: repeat(4, 1fr);
+    grid-template-columns: repeat(6, 1fr);
     align-items: center;
     z-index: 80;
 }
@@ -78,14 +78,15 @@
     max-width: 100%;
 }
 
-/* When Mobile Mode is active on Desktop screens (> 768px), render a centered Mobile App Shell */
-@media (min-width: 769px) {
+/* When Mobile Mode is active on Desktop screens (> 768px), render a centered Mobile App Shell.
+   Skip this cap on touch devices and landscape phones so they use the full width. */
+@media (min-width: 769px) and (hover: hover) and (pointer: fine) and (min-height: 541px) {
     [data-view-mode="mobile"] body {
         background: var(--bg-surface);
     }
 
     .app-shell.view-mode-mobile {
-        max-width: 480px;
+        max-width: 520px;
         margin: 0 auto;
         min-height: 100vh;
         background: var(--bg-primary);
@@ -93,12 +94,22 @@
         border-right: 1px solid var(--border);
         box-shadow: 0 0 40px rgba(0, 0, 0, 0.18);
         position: relative;
+        transition: max-width 0.2s ease;
+    }
+
+    .app-shell.view-mode-mobile.has-watch-rail {
+        max-width: 860px;
     }
 
     .app-shell.view-mode-mobile .mobile-bottom-nav {
-        max-width: 480px;
+        max-width: 520px;
         border-left: 1px solid var(--border);
         border-right: 1px solid var(--border);
+        transition: max-width 0.2s ease;
+    }
+
+    .app-shell.view-mode-mobile.has-watch-rail .mobile-bottom-nav {
+        max-width: 860px;
     }
 }
 
@@ -138,45 +149,65 @@
     gap: 0.5rem;
 }
 
+/* Mobile Library Watch Mode: video on left, scrollable library list on right like YouTube */
+[data-view-mode="mobile"] .container.mobile-container:not(.subpage-mode):not(.theater-mode):not(.side-player-active) {
+    display: grid;
+    grid-template-columns: minmax(0, 1.48fr) minmax(136px, 0.92fr);
+    gap: 0.6rem;
+    align-items: start;
+    padding: 0.6rem 0.65rem calc(74px + env(safe-area-inset-bottom, 0px));
+}
+
 [data-view-mode="mobile"] .container.mobile-container.subpage-mode {
-    padding: 0.85rem 0.85rem calc(76px + env(safe-area-inset-bottom, 0px));
+    padding: 0.65rem 0.7rem calc(76px + env(safe-area-inset-bottom, 0px));
 }
 
 [data-view-mode="mobile"] .container.subpage-mode .player-section:not(.floating-player) {
     position: static;
     margin-bottom: 1rem;
+    border-bottom: none;
 }
 
 [data-view-mode="mobile"] .player-section:not(.floating-player) {
-    position: sticky;
-    top: 53px;
-    z-index: 40;
+    position: static;
     background: var(--bg-primary);
     width: 100%;
-    border-bottom: 1px solid var(--border);
+    border-bottom: none;
 }
 
 [data-view-mode="mobile"] .player-section:not(.floating-player) .video-wrapper {
-    border-radius: 0;
-    border-left: none;
-    border-right: none;
-    border-top: none;
+    border-radius: 10px;
 }
 
 [data-view-mode="mobile"] .player-section:not(.floating-player) .player-bar {
-    padding: 0.65rem 0.85rem 0.75rem;
+    padding: 0.55rem 0.15rem 0.65rem;
     margin-top: 0;
-    border-bottom: none;
-    gap: 0.6rem;
+    border-bottom: 1px solid var(--border);
+    gap: 0.5rem;
 }
 
 [data-view-mode="mobile"] .video-meta h2 {
-    font-size: 1.02rem;
-    line-height: 1.32;
+    font-size: 0.96rem;
+    line-height: 1.3;
 }
 
 [data-view-mode="mobile"] .video-meta p {
+    font-size: 0.8rem;
+}
+
+[data-view-mode="mobile"] .video-description-box {
+    margin-top: 0.65rem;
+    padding: 0.65rem 0.8rem;
+    border-radius: 10px;
+}
+
+[data-view-mode="mobile"] .video-description-meta {
+    font-size: 0.78rem;
+}
+
+[data-view-mode="mobile"] .video-description-text {
     font-size: 0.82rem;
+    line-height: 1.45;
 }
 
 /* Horizontally scrollable touch-friendly pill strip for player controls on Mobile */
@@ -185,7 +216,7 @@
     flex-wrap: nowrap;
     overflow-x: auto;
     padding-bottom: 0.15rem;
-    gap: 0.45rem;
+    gap: 0.4rem;
     -webkit-overflow-scrolling: touch;
     scrollbar-width: none;
 }
@@ -196,41 +227,251 @@
 
 [data-view-mode="mobile"] .player-section:not(.floating-player) .ctrl-btn {
     flex-shrink: 0;
-    padding: 0.45rem 0.8rem;
-    font-size: 0.8rem;
-    min-height: 36px;
+    padding: 0.38rem 0.68rem;
+    font-size: 0.76rem;
+    min-height: 32px;
 }
 
-/* Natural page scrolling for Video Library in Mobile Mode (no trapped inner scroll container) */
-[data-view-mode="mobile"] .container:not(.theater-mode):not(.side-player-active) .gallery-section {
-    position: static;
+/* Compact YouTube-style Floating Miniplayer in Mobile Mode */
+[data-view-mode="mobile"] .miniplayer-footer {
+    padding: 0.48rem 0.68rem 0.54rem;
+}
+
+[data-view-mode="mobile"] .miniplayer-title {
+    font-size: 0.82rem;
+}
+
+[data-view-mode="mobile"] .miniplayer-subtitle {
+    font-size: 0.71rem;
+}
+
+[data-view-mode="mobile"] .yt-mini-center {
+    gap: 12px;
+}
+
+[data-view-mode="mobile"] .yt-mini-ctrl-btn {
+    width: 36px;
+    height: 36px;
+}
+
+[data-view-mode="mobile"] .yt-mini-ctrl-btn svg {
+    width: 24px;
+    height: 24px;
+}
+
+[data-view-mode="mobile"] .yt-mini-ctrl-btn.yt-mini-play-btn {
+    width: 46px;
+    height: 46px;
+}
+
+[data-view-mode="mobile"] .yt-mini-ctrl-btn.yt-mini-play-btn svg {
+    width: 28px;
+    height: 28px;
+}
+
+/* Mobile YouTube Watch Stage: Video on left, scrollable Recommended Videos rail on right */
+[data-view-mode="mobile"] .watch-stage-layout {
+    display: grid;
+    grid-template-columns: minmax(0, 1.52fr) minmax(136px, 0.94fr);
+    grid-template-rows: auto auto;
+    grid-template-areas:
+        "primary rail"
+        "details details";
+    gap: 0.6rem;
+    align-items: stretch;
+}
+
+[data-view-mode="mobile"] .recommended-rail {
+    position: relative;
+    top: auto;
+    height: auto;
     max-height: none;
-    border: none;
-    border-radius: 0;
-    background: transparent;
-    padding: 0.65rem 0.85rem 1rem;
+    min-height: 215px;
+}
+
+[data-view-mode="mobile"] .recommended-rail-inner {
+    position: absolute;
+    inset: 0;
+    border-radius: 10px;
+}
+
+[data-view-mode="mobile"] .recommended-rail-header {
+    padding: 0.48rem 0.55rem;
+}
+
+[data-view-mode="mobile"] .recommended-rail-title {
+    font-size: 0.78rem;
+}
+
+[data-view-mode="mobile"] .recommended-rail-count {
+    font-size: 0.66rem;
+    padding: 0.08rem 0.38rem;
+}
+
+[data-view-mode="mobile"] .recommended-rail-list {
+    padding: 0.35rem;
+    gap: 0.42rem;
+}
+
+[data-view-mode="mobile"] .recommended-rail-card {
+    flex-direction: column;
+    gap: 0.32rem;
+    padding: 0.3rem;
+    border-radius: 8px;
+}
+
+[data-view-mode="mobile"] .recommended-rail-thumb {
+    width: 100%;
+    border-radius: 6px;
+}
+
+[data-view-mode="mobile"] .recommended-rail-card-title {
+    font-size: 0.74rem;
+    line-height: 1.26;
+}
+
+[data-view-mode="mobile"] .recommended-rail-card-author,
+[data-view-mode="mobile"] .recommended-rail-card-views {
+    font-size: 0.68rem;
+}
+
+/* Scrollable Side Library List in Mobile Mode (Right of Video) */
+[data-view-mode="mobile"] .container:not(.theater-mode):not(.side-player-active) .gallery-section {
+    position: sticky;
+    top: 58px;
+    max-height: calc(100vh - 130px);
+    display: flex;
+    flex-direction: column;
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 0.5rem 0.4rem 0.5rem 0.5rem;
+}
+
+[data-view-mode="mobile"] .container:not(.theater-mode):not(.side-player-active) .gallery-header {
+    margin-bottom: 0.5rem;
+    padding-bottom: 0.45rem;
+    gap: 0.4rem;
+}
+
+[data-view-mode="mobile"] .container:not(.theater-mode):not(.side-player-active) .gallery-title-group h3 {
+    font-size: 0.85rem;
 }
 
 [data-view-mode="mobile"] .container:not(.theater-mode):not(.side-player-active) .video-grid {
-    overflow-y: visible;
-    padding-right: 0;
-    gap: 0.65rem;
+    overflow-y: auto;
+    flex: 1;
+    min-height: 0;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+    padding-right: 0.2rem;
+    gap: 0.45rem;
 }
 
 [data-view-mode="mobile"] .filter-select {
-    font-size: 16px;
-    padding: 0.48rem 0.7rem;
+    font-size: 13px;
+    padding: 0.34rem 0.45rem;
+}
+
+[data-view-mode="mobile"] .container:not(.theater-mode):not(.side-player-active) .video-card {
+    flex-direction: column;
+    gap: 0.35rem;
+    padding: 0.35rem;
+    border-radius: 8px;
 }
 
 [data-view-mode="mobile"] .container:not(.theater-mode):not(.side-player-active) .card-thumb {
-    width: 138px;
+    width: 100%;
+    border-radius: 6px;
+}
+
+[data-view-mode="mobile"] .container:not(.theater-mode):not(.side-player-active) .card-title {
+    font-size: 0.76rem;
+    line-height: 1.25;
+}
+
+[data-view-mode="mobile"] .container:not(.theater-mode):not(.side-player-active) .card-folder,
+[data-view-mode="mobile"] .container:not(.theater-mode):not(.side-player-active) .card-sub,
+[data-view-mode="mobile"] .container:not(.theater-mode):not(.side-player-active) .card-watch-progress {
+    font-size: 0.68rem;
 }
 
 [data-view-mode="mobile"] .card-fav-btn,
 [data-view-mode="mobile"] .card-download-btn {
-    width: 32px;
-    height: 32px;
-    font-size: 0.92rem;
+    width: 26px;
+    height: 26px;
+    font-size: 0.8rem;
+}
+
+/* Wider Mobile Viewports (landscape phones, tablets, or desktop Mobile preview with watch rail) */
+@media (min-width: 620px) {
+    [data-view-mode="mobile"] .watch-stage-layout {
+        grid-template-columns: minmax(0, 1fr) clamp(230px, 35%, 310px);
+        grid-template-rows: auto 1fr;
+        grid-template-areas:
+            "primary rail"
+            "details rail";
+        gap: 0 0.9rem;
+        align-items: start;
+    }
+
+    [data-view-mode="mobile"] .recommended-rail {
+        position: sticky;
+        top: 62px;
+        height: calc(100vh - 134px);
+        max-height: calc(100vh - 134px);
+        min-height: 300px;
+    }
+
+    [data-view-mode="mobile"] .recommended-rail-inner {
+        position: static;
+        height: 100%;
+    }
+
+    [data-view-mode="mobile"] .recommended-rail-header {
+        padding: 0.6rem 0.72rem;
+    }
+
+    [data-view-mode="mobile"] .recommended-rail-title {
+        font-size: 0.86rem;
+    }
+
+    [data-view-mode="mobile"] .recommended-rail-list {
+        padding: 0.45rem;
+        gap: 0.45rem;
+    }
+
+    [data-view-mode="mobile"] .recommended-rail-card {
+        flex-direction: row;
+        align-items: flex-start;
+        gap: 0.55rem;
+        padding: 0.35rem;
+    }
+
+    [data-view-mode="mobile"] .recommended-rail-thumb {
+        width: 108px;
+    }
+
+    [data-view-mode="mobile"] .recommended-rail-card-title {
+        font-size: 0.8rem;
+    }
+
+    [data-view-mode="mobile"] .container.mobile-container:not(.subpage-mode):not(.theater-mode):not(.side-player-active) {
+        grid-template-columns: minmax(0, 1fr) clamp(230px, 35%, 310px);
+        gap: 0.85rem;
+        padding: 0.75rem 0.85rem calc(76px + env(safe-area-inset-bottom, 0px));
+    }
+
+    [data-view-mode="mobile"] .container:not(.theater-mode):not(.side-player-active) .video-card {
+        flex-direction: row;
+        align-items: flex-start;
+        gap: 0.55rem;
+        padding: 0.4rem;
+    }
+
+    [data-view-mode="mobile"] .container:not(.theater-mode):not(.side-player-active) .card-thumb {
+        width: 108px;
+    }
 }
 
 /* Subpages (History & Favorites) in Mobile Mode */
@@ -283,6 +524,15 @@
         gap: 1rem;
     }
 
+    [data-view-mode="desktop"] .watch-stage-layout {
+        grid-template-columns: minmax(0, 1fr) 300px;
+        gap: 0 1rem;
+    }
+
+    [data-view-mode="desktop"] .recommended-rail-thumb {
+        width: 118px;
+    }
+
     [data-view-mode="desktop"] .history-page {
         grid-template-columns: minmax(0, 1fr) 260px;
         gap: 1rem;
@@ -307,6 +557,15 @@
         grid-template-columns: minmax(0, 1fr) 220px;
         padding: 0.75rem;
         gap: 0.75rem;
+    }
+
+    [data-view-mode="desktop"] .watch-stage-layout {
+        grid-template-columns: minmax(0, 1fr) 210px;
+        gap: 0 0.75rem;
+    }
+
+    [data-view-mode="desktop"] .recommended-rail-thumb {
+        width: 84px;
     }
 
     [data-view-mode="desktop"] .container:not(.theater-mode):not(.side-player-active) .card-thumb {

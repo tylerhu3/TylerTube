@@ -50,7 +50,7 @@ export function ffprobeJSON(file) {
     execFile(
       findFfprobeBinary(),
       ["-v", "error", "-print_format", "json", "-show_streams", "-show_format", file],
-      { timeout: PROBE_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024 },
+      { timeout: PROBE_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024, windowsHide: true },
       (err, stdout, stderr) => {
         if (err && err.code === "ENOENT") {
           reject(new UploadError(500, "PROBE_UNAVAILABLE", "ffprobe isn't installed on the server, so the video can't be checked. Your upload is kept; retry once it's fixed."));

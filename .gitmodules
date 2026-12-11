@@ -1,5 +1,5 @@
 [submodule "redirect-site"]
 	path = redirect-site
-	url = https://github.com/tylerhu3/RedirectUrl.git
+	url = https://github.com/tylerhu3/RedirectUrl-TylerTube.git
 	branch = main
 	ignore = all

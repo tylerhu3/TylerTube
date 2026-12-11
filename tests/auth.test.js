@@ -36,20 +36,27 @@ test("isAuthConfigured detects missing vs valid credentials", () => {
 });
 
 test("determineRedirectUri parses proto and host", () => {
-  const req = {
-    headers: {
-      host: "localhost:5173"
-    }
-  };
-  assert.equal(determineRedirectUri(req), "http://localhost:5173/api/auth/google/callback");
+  const origRedirect = process.env.GOOGLE_REDIRECT_URI;
+  try {
+    delete process.env.GOOGLE_REDIRECT_URI;
+    const req = {
+      headers: {
+        host: "localhost:5173"
+      }
+    };
+    assert.equal(determineRedirectUri(req), "http://localhost:5173/api/auth/google/callback");
 
-  const reqForwarded = {
-    headers: {
-      "x-forwarded-host": "tube.example.com",
-      "x-forwarded-proto": "https"
-    }
-  };
-  assert.equal(determineRedirectUri(reqForwarded), "https://tube.example.com/api/auth/google/callback");
+    const reqForwarded = {
+      headers: {
+        "x-forwarded-host": "tube.example.com",
+        "x-forwarded-proto": "https"
+      }
+    };
+    assert.equal(determineRedirectUri(reqForwarded), "https://tube.example.com/api/auth/google/callback");
+  } finally {
+    if (origRedirect) process.env.GOOGLE_REDIRECT_URI = origRedirect;
+    else delete process.env.GOOGLE_REDIRECT_URI;
+  }
 });
 
 test("buildGoogleAuthUrl constructs valid Google OAuth link", () => {

@@ -20,7 +20,8 @@ import {
   SkipIndicators,
   StatsPanel,
   SeekBar,
-  ControlBar
+  ControlBar,
+  MiniPlayerOverlay
 } from "./webcodecs/PlayerChrome";
 import { WebCodecsEngine } from "./webcodecs/WebCodecsEngine";
 import { BackgroundAudio } from "./webcodecs/backgroundAudio";
@@ -81,7 +82,14 @@ const WebCodecsPlayer = forwardRef(function WebCodecsPlayer(
     onTimeUpdate,
     onEnded,
     isHidden = false,
-    onToggleTheater
+    isMiniPlayer = false,
+    onToggleTheater,
+    onExpandMiniPlayer,
+    onCloseMiniPlayer,
+    onPrev,
+    onNext,
+    canNavigate = true,
+    suppressClickRef
   },
   ref
 ) {
@@ -1189,7 +1197,18 @@ const WebCodecsPlayer = forwardRef(function WebCodecsPlayer(
     }
   };
 
+  useEffect(() => {
+    if (isMiniPlayer) {
+      setSettingsOpen(false);
+      setStatsOpen(false);
+    }
+  }, [isMiniPlayer]);
+
   const handleCanvasClick = (e) => {
+    if (suppressClickRef?.current) {
+      suppressClickRef.current = false;
+      return;
+    }
     const revealOnly = tapRevealOnlyRef.current;
     const wasAudioLocked = audioLockedOnPressRef.current;
     tapRevealOnlyRef.current = false;
@@ -1212,6 +1231,7 @@ const WebCodecsPlayer = forwardRef(function WebCodecsPlayer(
       lastTapTimeRef.current = 0;
       if (relX < 0.3) skipBy(-10);
       else if (relX > 0.7) skipBy(10);
+      else if (isMiniPlayer && onExpandMiniPlayer) onExpandMiniPlayer();
       else handleToggleFullscreen();
       return;
     }
@@ -1220,7 +1240,7 @@ const WebCodecsPlayer = forwardRef(function WebCodecsPlayer(
       showControlsTemporarily();
       return;
     }
-    clickToggleTimerRef.current = setTimeout(() => togglePlayPause(true), 220);
+    clickToggleTimerRef.current = setTimeout(() => togglePlayPause(!isMiniPlayer), 220);
   };
 
   const startDrag = (clientX) => {
@@ -1295,9 +1315,11 @@ const WebCodecsPlayer = forwardRef(function WebCodecsPlayer(
   return (
     <div
       ref={playerBoxRef}
-      className={`yt-drive-player yt-webcodecs-player ${isPaused ? "paused" : ""} ${
-        controlsAreHidden ? "controls-hidden" : ""
-      } ${isPseudoFullscreen ? "pseudo-fullscreen" : ""}`}
+      className={`yt-drive-player yt-webcodecs-player ${isMiniPlayer ? "yt-mini-mode" : ""} ${
+        isPaused ? "paused" : ""
+      } ${controlsAreHidden ? "controls-hidden" : ""} ${
+        isPseudoFullscreen ? "pseudo-fullscreen" : ""
+      }`}
       onMouseMove={showControlsTemporarily}
       onTouchStart={showControlsTemporarily}
       onMouseLeave={() => {
@@ -1323,14 +1345,16 @@ const WebCodecsPlayer = forwardRef(function WebCodecsPlayer(
         </button>
       )}
 
-      <PlayerTopBar
-        tag="⚡ WEBCODECS"
-        title={displayChannelName}
-        isBuffering={isBuffering}
-        bufferedAheadSec={bufferedAheadSec}
-        fps={fps}
-        statusText={statusText}
-      />
+      {!isMiniPlayer && (
+        <PlayerTopBar
+          tag="⚡ WEBCODECS"
+          title={displayChannelName}
+          isBuffering={isBuffering}
+          bufferedAheadSec={bufferedAheadSec}
+          fps={fps}
+          statusText={statusText}
+        />
+      )}
 
       {!hasFirstFrame && video?.poster && (
         <img
@@ -1370,68 +1394,100 @@ const WebCodecsPlayer = forwardRef(function WebCodecsPlayer(
 
       <PlayerBezel type={bezelType} bezelKey={bezelKey} />
       <SkipIndicators leftLabel={skipLeftLabel} rightLabel={skipRightLabel} />
-      <StatsPanel open={statsOpen} lines={statsLines} onClose={() => setStatsOpen(false)} />
 
-      <SettingsMenu
-        menuRef={settingsMenuRef}
-        open={settingsOpen}
-        playbackSpeed={playbackSpeed}
-        quality={quality}
-        fpsSetting={fpsSetting}
-        streamFps={streamFps}
-        bufferMode={bufferMode}
-        bufferTarget={bufferTargetRef.current}
-        syncLabelTxt={syncLabelTxt}
-        loopEnabled={loopEnabled}
-        statsOpen={statsOpen}
-        onSetSpeed={handleSetSpeed}
-        onSetQuality={handleSetQuality}
-        onSetFps={handleSetFps}
-        onSetBufferTarget={handleSetBufferTarget}
-        onAdjustSync={handleAdjustSync}
-        onResetSync={handleResetSync}
-        onToggleLoop={handleToggleLoop}
-        onToggleStats={() => setStatsOpen((prev) => !prev)}
-      />
+      {!isMiniPlayer && (
+        <>
+          <StatsPanel open={statsOpen} lines={statsLines} onClose={() => setStatsOpen(false)} />
 
-      <div className="yt-bottom" onClick={(e) => e.stopPropagation()}>
-        <SeekBar
-          wrapRef={progressWrapRef}
-          isDragging={isDraggingSeek}
-          isHovering={isHoveringSeek}
-          hoverPct={hoverPct}
-          hoverTimeText={hoverTimeText}
-          bufferedPct={bufferedPct}
-          playedPct={playedPct}
-          handlers={seekHandlers}
-        />
-        <ControlBar
-          isPaused={isPaused}
-          isEnded={isEnded}
-          isMuted={isMuted}
-          volumePct={volumePct}
-          displayTime={displayTime}
-          duration={duration}
-          syncLabelTxt={syncLabelTxt}
-          quality={quality}
-          isFullscreen={isFullscreen}
-          settingsBtnRef={settingsBtnRef}
-          volumeLabel="WebCodecs player volume"
-          onTogglePlay={() => togglePlayPause(true)}
-          onSkip={skipBy}
-          onToggleMute={() => handleToggleMute(false)}
-          onSetVolume={handleSetVolume}
-          onAdjustSync={handleAdjustSync}
-          onResetSync={handleResetSync}
-          onToggleSettings={(e) => {
-            e.stopPropagation();
-            setSettingsOpen((prev) => !prev);
-            showControlsTemporarily();
-          }}
-          onToggleTheater={onToggleTheater}
-          onToggleFullscreen={handleToggleFullscreen}
-        />
-      </div>
+          <SettingsMenu
+            menuRef={settingsMenuRef}
+            open={settingsOpen}
+            playbackSpeed={playbackSpeed}
+            quality={quality}
+            fpsSetting={fpsSetting}
+            streamFps={streamFps}
+            bufferMode={bufferMode}
+            bufferTarget={bufferTargetRef.current}
+            syncLabelTxt={syncLabelTxt}
+            loopEnabled={loopEnabled}
+            statsOpen={statsOpen}
+            onSetSpeed={handleSetSpeed}
+            onSetQuality={handleSetQuality}
+            onSetFps={handleSetFps}
+            onSetBufferTarget={handleSetBufferTarget}
+            onAdjustSync={handleAdjustSync}
+            onResetSync={handleResetSync}
+            onToggleLoop={handleToggleLoop}
+            onToggleStats={() => setStatsOpen((prev) => !prev)}
+          />
+
+          <div className="yt-bottom" onClick={(e) => e.stopPropagation()}>
+            <SeekBar
+              wrapRef={progressWrapRef}
+              isDragging={isDraggingSeek}
+              isHovering={isHoveringSeek}
+              hoverPct={hoverPct}
+              hoverTimeText={hoverTimeText}
+              bufferedPct={bufferedPct}
+              playedPct={playedPct}
+              handlers={seekHandlers}
+            />
+            <ControlBar
+              isPaused={isPaused}
+              isEnded={isEnded}
+              isMuted={isMuted}
+              volumePct={volumePct}
+              displayTime={displayTime}
+              duration={duration}
+              syncLabelTxt={syncLabelTxt}
+              quality={quality}
+              isFullscreen={isFullscreen}
+              settingsBtnRef={settingsBtnRef}
+              volumeLabel="WebCodecs player volume"
+              onTogglePlay={() => togglePlayPause(true)}
+              onSkip={skipBy}
+              onToggleMute={() => handleToggleMute(false)}
+              onSetVolume={handleSetVolume}
+              onAdjustSync={handleAdjustSync}
+              onResetSync={handleResetSync}
+              onToggleSettings={(e) => {
+                e.stopPropagation();
+                setSettingsOpen((prev) => !prev);
+                showControlsTemporarily();
+              }}
+              onToggleTheater={onToggleTheater}
+              onToggleFullscreen={handleToggleFullscreen}
+            />
+          </div>
+        </>
+      )}
+
+      {isMiniPlayer && (
+        <>
+          <MiniPlayerOverlay
+            isPaused={isPaused}
+            isEnded={isEnded}
+            canNavigate={canNavigate}
+            onTogglePlay={() => togglePlayPause(false)}
+            onPrev={onPrev}
+            onNext={onNext}
+            onExpand={onExpandMiniPlayer}
+            onClose={onCloseMiniPlayer}
+          />
+          <div className="yt-mini-progress" onClick={(e) => e.stopPropagation()}>
+            <SeekBar
+              wrapRef={progressWrapRef}
+              isDragging={isDraggingSeek}
+              isHovering={isHoveringSeek}
+              hoverPct={hoverPct}
+              hoverTimeText={hoverTimeText}
+              bufferedPct={bufferedPct}
+              playedPct={playedPct}
+              handlers={seekHandlers}
+            />
+          </div>
+        </>
+      )}
     </div>
   );
 });

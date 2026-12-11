@@ -132,7 +132,7 @@ export function probeVideoDuration(filePath) {
         "default=noprint_wrappers=1:nokey=1",
         filePath
       ],
-      { timeout: 5000, stdio: ["ignore", "pipe", "ignore"] }
+      { timeout: 5000, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] }
     )
       .toString()
       .trim();
@@ -160,7 +160,7 @@ export function probeHasAudioStream(filePath) {
         "csv=p=0",
         filePath
       ],
-      { timeout: 5000, stdio: ["ignore", "pipe", "ignore"] }
+      { timeout: 5000, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] }
     )
       .toString()
       .trim();
@@ -188,7 +188,7 @@ export function probeVideoFrameRate(filePath) {
         "json",
         filePath
       ],
-      { timeout: 5000, stdio: ["ignore", "pipe", "ignore"] }
+      { timeout: 5000, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] }
     ).toString();
     const stream = JSON.parse(out)?.streams?.[0] || {};
     return { avg: String(stream.avg_frame_rate || ""), r: String(stream.r_frame_rate || "") };

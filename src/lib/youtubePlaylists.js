@@ -64,11 +64,17 @@ export function toPlayableYouTubeVideo(item) {
     id: `yt_${norm.id}`,
     ytId: norm.id,
     title: norm.title,
+    author: norm.author,
     duration: norm.duration,
+    viewCount: norm.viewCount,
     src: `yt:${norm.id}`,
     poster: norm.thumbnail,
     course: isShort ? "YouTube Shorts" : "YouTube",
     section: norm.author,
+    ...(typeof item?.description === "string" && item.description
+      ? { description: item.description }
+      : {}),
+    ...(item?.uploadDate ? { uploadDate: item.uploadDate } : {}),
     isYouTube: true,
     ...(isShort ? { isShort: true } : {})
   };

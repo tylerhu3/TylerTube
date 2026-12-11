@@ -337,6 +337,7 @@ export function fetchYouTubeWatchHistoryViaYtDlp({
     args.push(":ythistory");
 
     const child = spawnFn(binary, args, {
+      windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"]
     });
 

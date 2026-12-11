@@ -18,7 +18,13 @@ import {
   mergeYouTubeHistory,
   parseTakeoutWatchHistory
 } from "./lib/youtubeHistory";
-import { getAdjacentPlaylistVideo } from "./lib/youtubePlaylists";
+import {
+  isYouTubeVideo,
+  resolvePlayerState,
+  canNavigateInCurrentDomain,
+  getAdjacentDomainVideo
+} from "./lib/playbackSeparation";
+import { toPlayableYouTubeVideo } from "./lib/youtubePlaylists";
 import {
   fetchYouTubeHistory,
   recordYouTubeHistoryWatch,
@@ -39,6 +45,7 @@ const SIDE_PLAYER_STORAGE_KEY = "tylertube_side_player_prefs";
 const VIEW_MODE_STORAGE_KEY = "tylertube_view_mode";
 const SYNC_META_STORAGE_KEY = "tylertube_sync_meta";
 const YOUTUBE_RECENT_VIDEOS_KEY = "tylertube_youtube_recent_videos";
+const YOUTUBE_ENGLISH_ONLY_KEY = "tylertube_youtube_english_only";
 // Upload page (server/upload.js): the upload key, per device and never synced.
 const UPLOAD_KEY_STORAGE_KEY = "tylertube_upload_key";
 // Visitor log (server/visitors.js): this browser's visitor id and optional display name.
@@ -152,12 +159,17 @@ export default function App() {
     loadSavedWatchProgress()
   );
   const [favorites, setFavorites] = useState(() => loadSavedFavorites());
-  const [currentVideoId, setCurrentVideoId] = useState(() =>
+  const [libraryVideoId, setLibraryVideoId] = useState(() =>
     getInitialVideoId(watchProgress)
   );
-  const [activeCustomVideo, setActiveCustomVideo] = useState(null);
+  const [activeYouTubeVideo, setActiveYouTubeVideo] = useState(null);
   const [activeYouTubePlaylist, setActiveYouTubePlaylist] = useState(null);
+  const [youtubeFeedRecommended, setYoutubeFeedRecommended] = useState({
+    title: "Recommended",
+    items: []
+  });
   const [isYouTubePlaylistShuffled, setIsYouTubePlaylistShuffled] = useState(false);
+  const [activePlaybackSource, setActivePlaybackSource] = useState("youtube");
   const [currentPage, setCurrentPage] = useState("youtube");
   const [uploadPageOpened, setUploadPageOpened] = useState(false);
   if (currentPage === "upload" && !uploadPageOpened) setUploadPageOpened(true);
@@ -191,6 +203,17 @@ export default function App() {
     lastImportedAt: 0
   });
   const [youtubeInitialTab, setYoutubeInitialTab] = useState(null);
+  const [youtubeEnglishOnly, setYoutubeEnglishOnly] = useState(
+    () => readString(YOUTUBE_ENGLISH_ONLY_KEY, "true") !== "false"
+  );
+
+  const handleToggleYoutubeEnglishOnly = useCallback((nextValue) => {
+    setYoutubeEnglishOnly((prev) => {
+      const next = typeof nextValue === "boolean" ? nextValue : !prev;
+      writeString(YOUTUBE_ENGLISH_ONLY_KEY, next ? "true" : "false");
+      return next;
+    });
+  }, []);
 
   const applyServerYouTubeHistory = useCallback((data) => {
     if (!data) return;
@@ -356,6 +379,9 @@ export default function App() {
           targetPage === "upload")
       ) {
         setCurrentPage(targetPage);
+        if (targetPage === "home") {
+          setActivePlaybackSource("library");
+        }
       }
 
       if (authErr) {
@@ -556,90 +582,144 @@ export default function App() {
     return { inProgressCount: inProg, completedCount: comp };
   }, [historyItems]);
 
-  const currentVideo = useMemo(() => {
-    if (activeCustomVideo && activeCustomVideo.id === currentVideoId) {
-      return activeCustomVideo;
-    }
-    return (
-      VIDEO_LIBRARY.find((v) => v.id === currentVideoId) || activeCustomVideo || VIDEO_LIBRARY[0]
-    );
-  }, [currentVideoId, activeCustomVideo]);
+  const libraryVideo = useMemo(
+    () =>
+      VIDEO_LIBRARY.find((v) => v.id === libraryVideoId) || VIDEO_LIBRARY[0] || null,
+    [libraryVideoId]
+  );
+
+  const {
+    video: currentVideo,
+    source: currentPlaybackSource,
+    isHidden: isPlayerHidden
+  } = useMemo(
+    () =>
+      resolvePlayerState({
+        currentPage,
+        isSidePlayer,
+        activePlaybackSource,
+        libraryVideo,
+        activeYouTubeVideo
+      }),
+    [currentPage, isSidePlayer, activePlaybackSource, libraryVideo, activeYouTubeVideo]
+  );
 
   useEffect(() => {
-    if (!currentVideo?.id) return;
-    if (readString(LAST_VIDEO_STORAGE_KEY) === currentVideo.id) return;
-    writeString(LAST_VIDEO_STORAGE_KEY, currentVideo.id);
+    if (!libraryVideo?.id || isYouTubeVideo(libraryVideo)) return;
+    if (readString(LAST_VIDEO_STORAGE_KEY) === libraryVideo.id) return;
+    writeString(LAST_VIDEO_STORAGE_KEY, libraryVideo.id);
     syncStore.touch("lastVideoId");
-  }, [currentVideo?.id]);
+  }, [libraryVideo?.id]);
 
-  const activePlaylist =
+  const activeLibraryPlaylist =
     filteredVideos.length > 0 ? filteredVideos : VIDEO_LIBRARY;
 
-  const handlePrev = useCallback(() => {
-    if (currentVideo?.isYouTube && activeYouTubePlaylist?.items?.length > 0) {
-      const prevVideo = getAdjacentPlaylistVideo(
+  const canNavigateVideos = useMemo(
+    () =>
+      canNavigateInCurrentDomain({
+        currentVideo,
         activeYouTubePlaylist,
-        currentVideo.id,
-        -1,
-        { shuffle: isYouTubePlaylistShuffled }
-      );
-      if (prevVideo) {
-        setActiveCustomVideo(prevVideo);
-        setCurrentVideoId(prevVideo.id);
-        handleRecordYouTubeWatch(prevVideo);
-        return;
-      }
-    }
-    const idx = activePlaylist.findIndex((v) => v.id === currentVideo?.id);
-    const prevIdx =
-      idx === -1
-        ? 0
-        : (idx - 1 + activePlaylist.length) % activePlaylist.length;
-    setCurrentVideoId(activePlaylist[prevIdx].id);
-  }, [
-    activePlaylist,
-    currentVideo,
-    activeYouTubePlaylist,
-    isYouTubePlaylistShuffled,
-    handleRecordYouTubeWatch
-  ]);
+        libraryPlaylist: activeLibraryPlaylist
+      }),
+    [currentVideo, activeYouTubePlaylist, activeLibraryPlaylist]
+  );
 
-  const handleNext = useCallback(() => {
-    if (currentVideo?.isYouTube && activeYouTubePlaylist?.items?.length > 0) {
-      const nextVideo = getAdjacentPlaylistVideo(
+  const stepCurrentVideo = useCallback(
+    (direction) => {
+      const target = getAdjacentDomainVideo({
+        currentVideo,
+        direction,
         activeYouTubePlaylist,
-        currentVideo.id,
-        1,
-        { shuffle: isYouTubePlaylistShuffled }
-      );
-      if (nextVideo) {
-        setActiveCustomVideo(nextVideo);
-        setCurrentVideoId(nextVideo.id);
-        handleRecordYouTubeWatch(nextVideo);
-        return;
+        isYouTubePlaylistShuffled,
+        libraryPlaylist: activeLibraryPlaylist
+      });
+      if (!target) return;
+      if (target.source === "youtube") {
+        setActiveYouTubeVideo(target.video);
+        setActivePlaybackSource("youtube");
+        handleRecordYouTubeWatch(target.video);
+      } else {
+        setLibraryVideoId(target.video.id);
+        setActivePlaybackSource("library");
       }
-    }
-    const idx = activePlaylist.findIndex((v) => v.id === currentVideo?.id);
-    const nextIdx = idx === -1 ? 0 : (idx + 1) % activePlaylist.length;
-    setCurrentVideoId(activePlaylist[nextIdx].id);
-  }, [
-    activePlaylist,
-    currentVideo,
-    activeYouTubePlaylist,
-    isYouTubePlaylistShuffled,
-    handleRecordYouTubeWatch
-  ]);
+    },
+    [
+      currentVideo,
+      activeYouTubePlaylist,
+      isYouTubePlaylistShuffled,
+      activeLibraryPlaylist,
+      handleRecordYouTubeWatch
+    ]
+  );
+
+  const handlePrev = useCallback(() => stepCurrentVideo(-1), [stepCurrentVideo]);
+  const handleNext = useCallback(() => stepCurrentVideo(1), [stepCurrentVideo]);
+
+  const stepYouTubePlaylist = useCallback(
+    (direction) => {
+      if (!activeYouTubeVideo) return;
+      const target = getAdjacentDomainVideo({
+        currentVideo: activeYouTubeVideo,
+        direction,
+        activeYouTubePlaylist,
+        isYouTubePlaylistShuffled,
+        libraryPlaylist: []
+      });
+      if (!target || target.source !== "youtube") return;
+      setActiveYouTubeVideo(target.video);
+      setActivePlaybackSource("youtube");
+      handleRecordYouTubeWatch(target.video);
+    },
+    [
+      activeYouTubeVideo,
+      activeYouTubePlaylist,
+      isYouTubePlaylistShuffled,
+      handleRecordYouTubeWatch
+    ]
+  );
+
+  const handlePrevYouTubePlaylist = useCallback(
+    () => stepYouTubePlaylist(-1),
+    [stepYouTubePlaylist]
+  );
+  const handleNextYouTubePlaylist = useCallback(
+    () => stepYouTubePlaylist(1),
+    [stepYouTubePlaylist]
+  );
+
+  const handleNavigate = useCallback(
+    (nextPage) => {
+      setCurrentPage(nextPage);
+      if (!isSidePlayer) {
+        if (nextPage === "home") {
+          setActivePlaybackSource("library");
+          setActiveYouTubeVideo(null);
+          setActiveYouTubePlaylist(null);
+          setIsYouTubePlaylistShuffled(false);
+        } else if (nextPage === "youtube" || nextPage === "shorts") {
+          setActivePlaybackSource("youtube");
+        }
+      }
+    },
+    [isSidePlayer]
+  );
 
   const handleSelectYouTubeVideo = useCallback(
     (video, playlistContext = null) => {
-      setActiveCustomVideo(video);
-      setCurrentVideoId(video.id);
+      if (!video) return;
+      const ytVideo = { ...video, isYouTube: true };
+      setActiveYouTubeVideo(ytVideo);
+      setActivePlaybackSource("youtube");
       if (playlistContext && Array.isArray(playlistContext.items) && playlistContext.items.length > 0) {
         setActiveYouTubePlaylist(playlistContext);
+        if (playlistContext.isImplicitQueue || playlistContext.isShortsFeed) {
+          setIsYouTubePlaylistShuffled(false);
+        }
       } else {
         setActiveYouTubePlaylist(null);
+        setIsYouTubePlaylistShuffled(false);
       }
-      handleRecordYouTubeWatch(video);
+      handleRecordYouTubeWatch(ytVideo);
       window.scrollTo({ top: 0, behavior: "smooth" });
     },
     [handleRecordYouTubeWatch]
@@ -647,15 +727,19 @@ export default function App() {
 
   const handleSelectVideo = useCallback(
     (video) => {
-      if (video?.isYouTube || String(video?.id || "").startsWith("yt_")) {
+      if (!video) return;
+      if (isYouTubeVideo(video)) {
         handleSelectYouTubeVideo(video, null);
         if (currentPage !== "youtube" && currentPage !== "shorts" && !isSidePlayer) {
-          setCurrentPage("youtube");
+          setCurrentPage(video.isShort ? "shorts" : "youtube");
         }
         return;
       }
+      setActiveYouTubeVideo(null);
       setActiveYouTubePlaylist(null);
-      setCurrentVideoId(video.id);
+      setIsYouTubePlaylistShuffled(false);
+      setLibraryVideoId(video.id);
+      setActivePlaybackSource("library");
       if (currentPage !== "home" && !isSidePlayer) {
         setCurrentPage("home");
         window.scrollTo({ top: 0, behavior: "smooth" });
@@ -668,6 +752,21 @@ export default function App() {
     },
     [currentPage, isSidePlayer, isTheaterMode, viewMode, handleSelectYouTubeVideo]
   );
+
+  const handleCloseYouTubePlayer = useCallback(() => {
+    setActiveYouTubeVideo(null);
+    setActiveYouTubePlaylist(null);
+    setIsYouTubePlaylistShuffled(false);
+    setIsSidePlayer(false);
+  }, []);
+
+  const handleRecommendedFeedChange = useCallback((items, title = "Recommended") => {
+    if (!Array.isArray(items) || items.length === 0) return;
+    setYoutubeFeedRecommended((prev) => {
+      if (prev.items === items && prev.title === title) return prev;
+      return { title, items };
+    });
+  }, []);
 
   const updateSidePlayerPrefs = useCallback((updater) => {
     setSidePlayerPrefs((prev) => {
@@ -687,12 +786,31 @@ export default function App() {
   }, []);
 
   const toggleSidePlayer = useCallback(() => {
-    setIsSidePlayer((prev) => {
-      const next = !prev;
-      if (next) setIsTheaterMode(false);
-      return next;
-    });
-  }, []);
+    if (!isSidePlayer) {
+      if (!currentVideo) return;
+      setActivePlaybackSource(currentPlaybackSource);
+      setIsTheaterMode(false);
+      setIsSidePlayer(true);
+      return;
+    }
+    setIsSidePlayer(false);
+    if (currentPlaybackSource === "youtube" && activeYouTubeVideo) {
+      if (currentPage !== "youtube" && currentPage !== "shorts") {
+        setCurrentPage(activeYouTubeVideo.isShort ? "shorts" : "youtube");
+      }
+    } else if (currentPlaybackSource === "library" && libraryVideo) {
+      if (currentPage !== "home") {
+        setCurrentPage("home");
+      }
+    }
+  }, [
+    isSidePlayer,
+    currentVideo,
+    currentPlaybackSource,
+    activeYouTubeVideo,
+    libraryVideo,
+    currentPage
+  ]);
 
   const handleTimeUpdate = useCallback((videoId, time, duration, options = {}) => {
     if (!videoId || !Number.isFinite(time) || time < 0) return;
@@ -844,10 +962,16 @@ export default function App() {
   }, []);
 
   const handleClearFavorites = useCallback(() => {
-    setFavorites({});
-    // Written as {} (not removed) so the cleared state syncs.
-    writeJSON(FAVORITES_STORAGE_KEY, {});
-    syncStore.touch("favorites");
+    setFavorites((prev) => {
+      // Only clear My Library favorites; keep YouTube Saved videos separated.
+      const next = {};
+      for (const [id, entry] of Object.entries(prev)) {
+        if (id.startsWith("yt_")) next[id] = entry;
+      }
+      writeJSON(FAVORITES_STORAGE_KEY, next);
+      syncStore.touch("favorites");
+      return next;
+    });
   }, []);
 
   const handleColorThemeChange = useCallback((nextColorTheme) => {
@@ -954,11 +1078,6 @@ export default function App() {
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [toggleTheaterMode, toggleSidePlayer, toggleViewMode, currentPage, viewMode]);
 
-  const isPlayerHidden =
-    currentPage !== "home" &&
-    !isSidePlayer &&
-    !((currentPage === "youtube" || currentPage === "shorts") && activeCustomVideo);
-
   const shortsPosition = useMemo(() => {
     if (
       !currentVideo?.isShort ||
@@ -1009,14 +1128,98 @@ export default function App() {
     );
   }, [currentVideo?.id, currentVideo?.isShort, currentVideo?.ytId, activeYouTubePlaylist]);
 
+  const watchRecommended = useMemo(() => {
+    if (
+      currentPlaybackSource !== "youtube" ||
+      !currentVideo ||
+      currentVideo.isShort ||
+      isSidePlayer ||
+      isPlayerHidden
+    ) {
+      return { items: [], title: "Recommended", isPlaylist: false, playlistContext: null };
+    }
+
+    if (
+      activeYouTubePlaylist &&
+      !activeYouTubePlaylist.isShortsFeed &&
+      Array.isArray(activeYouTubePlaylist.items) &&
+      activeYouTubePlaylist.items.length > 0
+    ) {
+      const isExplicitPlaylist = !activeYouTubePlaylist.isImplicitQueue;
+      return {
+        items: activeYouTubePlaylist.items,
+        title: isExplicitPlaylist
+          ? activeYouTubePlaylist.title || "Playlist Queue"
+          : activeYouTubePlaylist.title && activeYouTubePlaylist.title !== "For You"
+            ? `Recommended · ${activeYouTubePlaylist.title}`
+            : "Recommended",
+        isPlaylist: isExplicitPlaylist,
+        playlistContext: activeYouTubePlaylist
+      };
+    }
+
+    if (youtubeFeedRecommended.items.length > 0) {
+      return {
+        items: youtubeFeedRecommended.items,
+        title: youtubeFeedRecommended.title || "Recommended",
+        isPlaylist: false,
+        playlistContext: {
+          id: "yt_queue_recommended_feed",
+          title: youtubeFeedRecommended.title || "Recommended",
+          items: youtubeFeedRecommended.items,
+          isImplicitQueue: true
+        }
+      };
+    }
+
+    if (youtubeHistory.length > 0) {
+      const fallbackItems = youtubeHistory.slice(0, 20);
+      return {
+        items: fallbackItems,
+        title: "Up Next",
+        isPlaylist: false,
+        playlistContext: {
+          id: "yt_queue_recent_fallback",
+          title: "Up Next",
+          items: fallbackItems,
+          isImplicitQueue: true
+        }
+      };
+    }
+
+    return { items: [], title: "Recommended", isPlaylist: false, playlistContext: null };
+  }, [
+    currentPlaybackSource,
+    currentVideo,
+    isSidePlayer,
+    isPlayerHidden,
+    activeYouTubePlaylist,
+    youtubeFeedRecommended,
+    youtubeHistory
+  ]);
+
+  const handleSelectRecommendedVideo = useCallback(
+    (item) => {
+      const playable = toPlayableYouTubeVideo(item);
+      if (!playable) return;
+      handleSelectYouTubeVideo(playable, watchRecommended.playlistContext);
+    },
+    [handleSelectYouTubeVideo, watchRecommended.playlistContext]
+  );
+
+  const hasWatchSideRail =
+    watchRecommended.items.length > 0 ||
+    (currentPage === "home" && !isTheaterMode && !isSidePlayer);
+
   return (
-    <div className={`app-shell view-mode-${viewMode}`}>
+    <div className={`app-shell view-mode-${viewMode} ${hasWatchSideRail ? "has-watch-rail" : ""}`}>
       <Navbar
         searchQuery={searchQuery}
         onSearchChange={setSearchQuery}
         isTheaterMode={isTheaterMode}
         onToggleTheater={toggleTheaterMode}
         isSidePlayer={isSidePlayer}
+        canToggleSidePlayer={Boolean(isSidePlayer || currentVideo)}
         onToggleSidePlayer={toggleSidePlayer}
         viewMode={viewMode}
         theme={theme}
@@ -1025,7 +1228,7 @@ export default function App() {
         onColorThemeChange={handleColorThemeChange}
         onToggleMenu={() => setIsMenuOpen((prev) => !prev)}
         currentPage={currentPage}
-        onNavigate={setCurrentPage}
+        onNavigate={handleNavigate}
         auth={auth}
         onLogout={handleLogout}
       />
@@ -1034,7 +1237,7 @@ export default function App() {
         isOpen={isMenuOpen}
         onClose={() => setIsMenuOpen(false)}
         currentPage={currentPage}
-        onNavigate={setCurrentPage}
+        onNavigate={handleNavigate}
         viewMode={viewMode}
         onViewModeChange={handleViewModeChange}
         theme={theme}
@@ -1053,7 +1256,9 @@ export default function App() {
       />
 
       <main
-        className={`container ${viewMode === "mobile" ? "mobile-container" : ""} ${currentPage !== "home"
+        className={`container ${viewMode === "mobile" ? "mobile-container" : ""} ${
+          watchRecommended.items.length > 0 ? "youtube-watch-active" : ""
+        } ${currentPage !== "home"
             ? "subpage-mode"
             : `${isTheaterMode ? "theater-mode" : ""} ${isSidePlayer ? "side-player-active" : ""
             }`
@@ -1078,6 +1283,7 @@ export default function App() {
           onEnded={handleNext}
           onPrev={handlePrev}
           onNext={handleNext}
+          canNavigate={canNavigateVideos}
           savedTime={watchProgress[currentVideo?.id]?.time || 0}
           savedProgress={watchProgress[currentVideo?.id]}
           onTimeUpdate={handleTimeUpdate}
@@ -1092,12 +1298,15 @@ export default function App() {
           viewMode={viewMode}
           onToggleTheater={toggleTheaterMode}
           shortsPosition={shortsPosition}
+          recommendedVideos={watchRecommended.items}
+          recommendedTitle={watchRecommended.title}
+          onSelectRecommendedVideo={handleSelectRecommendedVideo}
+          isRecommendedPlaylist={watchRecommended.isPlaylist}
+          isPlaylistShuffled={isYouTubePlaylistShuffled}
+          onTogglePlaylistShuffle={() => setIsYouTubePlaylistShuffled((prev) => !prev)}
           onClose={
-            activeCustomVideo
-              ? () => {
-                setActiveCustomVideo(null);
-                setActiveYouTubePlaylist(null);
-              }
+            currentPlaybackSource === "youtube" && activeYouTubeVideo
+              ? handleCloseYouTubePlayer
               : undefined
           }
         />
@@ -1114,7 +1323,7 @@ export default function App() {
             onCourseChange={handleCourseChange}
             onSectionChange={setSelectedSection}
             onFilterWatchStatusChange={setFilterWatchStatus}
-            currentVideoId={currentVideo?.id}
+            currentVideoId={currentPlaybackSource === "library" ? currentVideo?.id : ""}
             watchProgress={watchProgress}
             favorites={favorites}
             onToggleFavorite={handleToggleFavorite}
@@ -1133,12 +1342,12 @@ export default function App() {
             onToggleFavorite={handleToggleFavorite}
             onRemoveFromHistory={handleRemoveFromHistory}
             onClearHistory={handleClearHistory}
-            onNavigateHome={() => setCurrentPage("home")}
+            onNavigateHome={() => handleNavigate("home")}
             youtubeHistorySync={youtubeHistorySync}
             onSyncYouTubeHistory={handleSyncYouTubeHistory}
             onOpenYouTubeHistorySync={() => {
               setYoutubeInitialTab("recent");
-              setCurrentPage("youtube");
+              handleNavigate("youtube");
             }}
           />
         )}
@@ -1147,18 +1356,18 @@ export default function App() {
           <FavoritesPage
             favoriteItems={favoriteItems}
             watchProgress={watchProgress}
-            currentVideoId={currentVideo?.id}
+            currentVideoId={currentPlaybackSource === "library" ? currentVideo?.id : ""}
             onSelectVideo={handleSelectVideo}
             onToggleFavorite={handleToggleFavorite}
             onClearFavorites={handleClearFavorites}
-            onNavigateHome={() => setCurrentPage("home")}
+            onNavigateHome={() => handleNavigate("home")}
           />
         )}
 
         {currentPage === "youtube" && (
           <YouTubePage
             onSelectYouTubeVideo={handleSelectYouTubeVideo}
-            currentVideoId={currentVideo?.id}
+            currentVideoId={currentPlaybackSource === "youtube" ? currentVideo?.id : ""}
             favorites={favorites}
             onToggleFavorite={handleToggleFavorite}
             auth={auth}
@@ -1175,20 +1384,29 @@ export default function App() {
             activePlaylist={activeYouTubePlaylist}
             isPlaylistShuffled={isYouTubePlaylistShuffled}
             onTogglePlaylistShuffle={() => setIsYouTubePlaylistShuffled((prev) => !prev)}
-            onClearActivePlaylist={() => setActiveYouTubePlaylist(null)}
-            onPrevPlaylistVideo={handlePrev}
-            onNextPlaylistVideo={handleNext}
+            onClearActivePlaylist={() => {
+              setActiveYouTubePlaylist(null);
+              setIsYouTubePlaylistShuffled(false);
+            }}
+            onPrevPlaylistVideo={handlePrevYouTubePlaylist}
+            onNextPlaylistVideo={handleNextYouTubePlaylist}
+            englishOnly={youtubeEnglishOnly}
+            onToggleEnglishOnly={handleToggleYoutubeEnglishOnly}
+            onRecommendedFeedChange={handleRecommendedFeedChange}
           />
         )}
 
         {currentPage === "shorts" && (
           <ShortsPage
             onSelectShort={handleSelectYouTubeVideo}
-            currentVideoId={currentVideo?.id}
+            currentVideoId={currentPlaybackSource === "youtube" ? currentVideo?.id : ""}
             favorites={favorites}
             onToggleFavorite={handleToggleFavorite}
             auth={auth}
             youtubeHistory={youtubeHistory}
+            englishOnly={youtubeEnglishOnly}
+            onToggleEnglishOnly={handleToggleYoutubeEnglishOnly}
+            onRecommendedFeedChange={handleRecommendedFeedChange}
           />
         )}
 
@@ -1198,7 +1416,7 @@ export default function App() {
             <UploadPage
               keyStorageKey={UPLOAD_KEY_STORAGE_KEY}
               googleAuth={auth}
-              onNavigateHome={() => setCurrentPage("home")}
+              onNavigateHome={() => handleNavigate("home")}
             />
           </div>
         )}
@@ -1209,7 +1427,7 @@ export default function App() {
           <button
             type="button"
             className={`mobile-nav-item ${currentPage === "youtube" ? "active" : ""}`}
-            onClick={() => setCurrentPage("youtube")}
+            onClick={() => handleNavigate("youtube")}
           >
             <span className="mobile-nav-icon" aria-hidden="true">
               <svg width="20" height="20" viewBox="0 0 24 24" fill={currentPage === "youtube" ? "currentColor" : "none"} stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -1223,7 +1441,7 @@ export default function App() {
           <button
             type="button"
             className={`mobile-nav-item ${currentPage === "shorts" ? "active" : ""}`}
-            onClick={() => setCurrentPage("shorts")}
+            onClick={() => handleNavigate("shorts")}
           >
             <span className="mobile-nav-icon" aria-hidden="true">
               <svg width="20" height="20" viewBox="0 0 24 24" fill={currentPage === "shorts" ? "currentColor" : "none"} stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -1237,7 +1455,7 @@ export default function App() {
           <button
             type="button"
             className={`mobile-nav-item ${currentPage === "home" ? "active" : ""}`}
-            onClick={() => setCurrentPage("home")}
+            onClick={() => handleNavigate("home")}
           >
             <span className="mobile-nav-icon" aria-hidden="true">
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -1250,7 +1468,7 @@ export default function App() {
           <button
             type="button"
             className={`mobile-nav-item ${currentPage === "history" ? "active" : ""}`}
-            onClick={() => setCurrentPage("history")}
+            onClick={() => handleNavigate("history")}
           >
             <span className="mobile-nav-icon" aria-hidden="true">
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -1268,7 +1486,7 @@ export default function App() {
           <button
             type="button"
             className={`mobile-nav-item ${currentPage === "favorites" ? "active" : ""}`}
-            onClick={() => setCurrentPage("favorites")}
+            onClick={() => handleNavigate("favorites")}
           >
             <span className="mobile-nav-icon" aria-hidden="true">
               <svg width="20" height="20" viewBox="0 0 24 24" fill={currentPage === "favorites" ? "currentColor" : "none"} stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">

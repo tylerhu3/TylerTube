@@ -22,7 +22,7 @@ export const config = {
   metricsPort: Number(process.env.TUNNEL_METRICS_PORT) || 20250,
   logFile: process.env.TUNNEL_LOG || defaultLogFile,
   redirectDir: process.env.REDIRECT_REPO_DIR || path.join(REPO_ROOT, "redirect-site"),
-  redirectRepo: process.env.REDIRECT_REPO_URL || "https://github.com/tylerhu3/RedirectUrl.git",
+  redirectRepo: process.env.REDIRECT_REPO_URL || "https://github.com/tylerhu3/RedirectUrl-TylerTube.git",
   redirectBranch: process.env.REDIRECT_BRANCH || "main"
 };
 
@@ -203,6 +203,7 @@ export async function waitForPublic(url, { attempts = 20, delayMs = 3000 } = {})
 
 async function git(args, opts = {}) {
   const { stdout } = await run("git", ["-C", config.redirectDir, ...args], {
+    windowsHide: true,
     env: { ...process.env, GIT_TERMINAL_PROMPT: "0" }, // never hang on a credential prompt
     ...opts
   });
@@ -224,6 +225,7 @@ async function ensureRedirectRepo() {
   if (fs.existsSync(path.join(config.redirectDir, ".git"))) return;
   log(`cloning ${config.redirectRepo} → ${config.redirectDir}`);
   await run("git", ["clone", config.redirectRepo, config.redirectDir], {
+    windowsHide: true,
     env: { ...process.env, GIT_TERMINAL_PROMPT: "0" }
   });
 }

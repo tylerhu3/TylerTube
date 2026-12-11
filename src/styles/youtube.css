@@ -1442,6 +1442,104 @@
     color: var(--accent);
 }
 
+.youtube-card-badge.source-tailored {
+    color: var(--accent);
+    font-weight: 700;
+}
+
+.youtube-tabs-refresh-btn {
+    margin-left: auto;
+}
+
+.youtube-tabs-controls {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+    flex-shrink: 0;
+}
+
+.youtube-tabs-controls .shorts-watch-feed-btn {
+    margin-left: 0;
+}
+
+.youtube-english-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    padding: 0.4rem 0.75rem;
+    border-radius: 20px;
+    border: 1px solid var(--border);
+    background: var(--bg-card);
+    color: var(--text-muted);
+    font-size: 0.82rem;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    user-select: none;
+    transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+}
+
+.youtube-english-toggle:hover {
+    border-color: var(--accent);
+    color: var(--text-main);
+}
+
+.youtube-english-toggle.is-checked {
+    border-color: var(--accent);
+    color: var(--text-main);
+    background: var(--accent-glow);
+}
+
+.youtube-english-toggle input[type="checkbox"] {
+    width: 14px;
+    height: 14px;
+    margin: 0;
+    accent-color: var(--accent);
+    cursor: pointer;
+}
+
+.youtube-tailored-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    flex-wrap: wrap;
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-left: 4px solid var(--accent);
+    border-radius: 12px;
+    padding: 0.75rem 1rem;
+    margin-bottom: 1.25rem;
+}
+
+.youtube-tailored-info {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+    min-width: 0;
+}
+
+.youtube-tailored-badge {
+    font-size: 0.9rem;
+    font-weight: 700;
+    color: var(--text-main);
+}
+
+.youtube-tailored-signals {
+    font-size: 0.8rem;
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.youtube-tailored-actions {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+}
+
 /* =========================================================
    YouTube Playlists: Queue Bar, Grid, Detail View & Modal
    ========================================================= */
@@ -2120,4 +2218,557 @@
         flex-direction: column;
         align-items: stretch;
     }
+}
+
+/* =========================================================
+   YouTube Comments (Regular Videos & Vertical Shorts Panel)
+   ========================================================= */
+.yt-comments-panel {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.05);
+}
+
+.yt-comments-panel.is-video-panel {
+    margin-top: 1rem;
+    width: 100%;
+}
+
+.yt-comments-panel.is-shorts-panel {
+    width: 380px;
+    height: min(76vh, 728px);
+    flex-shrink: 0;
+    border-radius: 16px;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.16);
+}
+
+.yt-comments-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.65rem;
+    flex-wrap: wrap;
+    padding: 0.75rem 1rem;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-card);
+    flex-shrink: 0;
+}
+
+.yt-comments-panel.is-collapsed .yt-comments-header {
+    border-bottom: none;
+}
+
+.yt-comments-title-group {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    min-width: 0;
+}
+
+.yt-comments-icon {
+    color: var(--accent);
+    flex-shrink: 0;
+}
+
+.yt-comments-heading {
+    font-size: 0.96rem;
+    font-weight: 700;
+    color: var(--text-main);
+    margin: 0;
+}
+
+.yt-comments-count {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--bg-surface);
+    color: var(--text-muted);
+    font-size: 0.76rem;
+    font-weight: 700;
+    padding: 0.12rem 0.5rem;
+    border-radius: 999px;
+    font-variant-numeric: tabular-nums;
+}
+
+.yt-comments-controls {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    flex-shrink: 0;
+}
+
+.yt-comments-sort {
+    display: inline-flex;
+    align-items: center;
+    background: var(--bg-surface);
+    border-radius: 999px;
+    padding: 2px;
+    gap: 2px;
+}
+
+.yt-comments-sort-btn {
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 0.76rem;
+    font-weight: 600;
+    padding: 0.24rem 0.62rem;
+    border-radius: 999px;
+    cursor: pointer;
+    transition: background 0.15s ease, color 0.15s ease;
+}
+
+.yt-comments-sort-btn:hover:not(:disabled) {
+    color: var(--text-main);
+}
+
+.yt-comments-sort-btn.active {
+    background: var(--active-btn-bg);
+    color: var(--active-btn-text);
+}
+
+.yt-comments-icon-btn,
+.yt-comments-toggle-btn {
+    border: 1px solid var(--border);
+    background: var(--bg-surface);
+    color: var(--text-main);
+    border-radius: 999px;
+    cursor: pointer;
+    font-size: 0.78rem;
+    font-weight: 600;
+    transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.yt-comments-icon-btn {
+    width: 28px;
+    height: 28px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    font-size: 0.88rem;
+}
+
+.yt-comments-toggle-btn {
+    padding: 0.26rem 0.7rem;
+}
+
+.yt-comments-icon-btn:hover:not(:disabled),
+.yt-comments-toggle-btn:hover {
+    background: var(--bg-surface-hover);
+    border-color: var(--accent);
+}
+
+.yt-comments-icon-btn:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+}
+
+.yt-comments-icon-btn.is-spinning {
+    animation: yt-spin 0.8s linear infinite;
+}
+
+.yt-comments-body {
+    padding: 0.85rem 1rem;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+}
+
+.yt-comments-panel.is-video-panel .yt-comments-body {
+    max-height: 480px;
+}
+
+.yt-comments-panel.is-shorts-panel .yt-comments-body {
+    flex: 1;
+    min-height: 0;
+}
+
+.yt-comments-list {
+    display: flex;
+    flex-direction: column;
+    gap: 1rem;
+}
+
+.yt-comment-item {
+    display: flex;
+    align-items: flex-start;
+    gap: 0.7rem;
+    min-width: 0;
+}
+
+.yt-comment-item.is-reply {
+    gap: 0.55rem;
+}
+
+.yt-comment-avatar {
+    width: 34px;
+    height: 34px;
+    border-radius: 50%;
+    object-fit: cover;
+    flex-shrink: 0;
+    background: var(--bg-surface);
+}
+
+.yt-comment-avatar.is-small {
+    width: 24px;
+    height: 24px;
+    font-size: 0.7rem;
+}
+
+.yt-comment-avatar-fallback {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--accent-glow);
+    color: var(--accent);
+    font-size: 0.82rem;
+    font-weight: 700;
+    border: 1px solid var(--border);
+}
+
+.yt-comment-body {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.22rem;
+}
+
+.yt-comment-pinned-label {
+    font-size: 0.72rem;
+    font-weight: 600;
+    color: var(--text-muted);
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+}
+
+.yt-comment-meta {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.45rem;
+    line-height: 1.3;
+}
+
+.yt-comment-author {
+    font-size: 0.82rem;
+    font-weight: 700;
+    color: var(--text-main);
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.yt-comment-author.is-uploader {
+    background: var(--active-btn-bg);
+    color: var(--active-btn-text);
+    padding: 0.08rem 0.5rem;
+    border-radius: 999px;
+    font-size: 0.76rem;
+}
+
+.yt-comment-verified {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: var(--text-muted);
+    color: var(--bg-card);
+    font-size: 0.6rem;
+    font-weight: 800;
+    flex-shrink: 0;
+}
+
+.yt-comment-author.is-uploader .yt-comment-verified {
+    background: var(--active-btn-text);
+    color: var(--active-btn-bg);
+}
+
+.yt-comment-time {
+    font-size: 0.75rem;
+    color: var(--text-muted);
+}
+
+.yt-comment-text-wrap {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0.2rem;
+}
+
+.yt-comment-text {
+    font-size: 0.88rem;
+    line-height: 1.46;
+    color: var(--text-main);
+    white-space: pre-wrap;
+    word-break: break-word;
+    margin: 0;
+}
+
+.yt-comment-text.is-clamped {
+    display: -webkit-box;
+    -webkit-line-clamp: 4;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+}
+
+.yt-comment-ts-btn {
+    border: none;
+    background: var(--accent-glow);
+    color: var(--accent);
+    font-family: inherit;
+    font-size: 0.84rem;
+    font-weight: 600;
+    padding: 0 0.3rem;
+    border-radius: 4px;
+    cursor: pointer;
+    font-variant-numeric: tabular-nums;
+    transition: background 0.12s ease, color 0.12s ease;
+}
+
+.yt-comment-ts-btn:hover {
+    background: var(--accent);
+    color: #ffffff;
+}
+
+.yt-comment-readmore-btn {
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 0.78rem;
+    font-weight: 600;
+    padding: 0;
+    cursor: pointer;
+}
+
+.yt-comment-readmore-btn:hover {
+    color: var(--text-main);
+    text-decoration: underline;
+}
+
+.yt-comment-footer {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.65rem;
+    margin-top: 0.12rem;
+}
+
+.yt-comment-stat {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.28rem;
+    font-size: 0.76rem;
+    font-weight: 600;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+}
+
+.yt-comment-heart-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.22rem;
+    font-size: 0.72rem;
+    font-weight: 600;
+    color: #ef4444;
+    background: rgba(239, 68, 68, 0.12);
+    padding: 0.08rem 0.45rem;
+    border-radius: 999px;
+}
+
+.yt-comment-replies-toggle {
+    border: none;
+    background: transparent;
+    color: var(--accent);
+    font-size: 0.78rem;
+    font-weight: 700;
+    padding: 0.18rem 0.45rem;
+    border-radius: 999px;
+    cursor: pointer;
+    transition: background 0.15s ease;
+}
+
+.yt-comment-replies-toggle:hover {
+    background: var(--accent-glow);
+}
+
+.yt-comment-replies {
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+    margin-top: 0.45rem;
+    padding-left: 0.75rem;
+    border-left: 2px solid var(--border);
+}
+
+.yt-comments-state {
+    text-align: center;
+    padding: 1.75rem 1rem;
+    color: var(--text-muted);
+    font-size: 0.88rem;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 0.65rem;
+}
+
+.yt-comments-error-text {
+    color: var(--danger);
+    margin: 0;
+}
+
+.yt-comments-inline-error {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    padding: 0.6rem 0.75rem;
+    border-radius: 8px;
+    background: var(--danger-bg, rgba(220, 38, 38, 0.1));
+    color: var(--danger);
+    font-size: 0.82rem;
+}
+
+.yt-comments-more-wrap {
+    display: flex;
+    justify-content: center;
+    padding-top: 0.25rem;
+}
+
+.yt-comments-action-btn {
+    border: 1px solid var(--border);
+    background: var(--bg-surface);
+    color: var(--text-main);
+    font-size: 0.82rem;
+    font-weight: 600;
+    padding: 0.45rem 1rem;
+    border-radius: 999px;
+    cursor: pointer;
+    transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.yt-comments-action-btn:hover:not(:disabled) {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #ffffff;
+}
+
+.yt-comments-loading-more {
+    text-align: center;
+    font-size: 0.8rem;
+    color: var(--text-muted);
+    padding: 0.4rem 0;
+}
+
+/* Comments loading skeletons */
+.yt-comments-skeleton-list {
+    display: flex;
+    flex-direction: column;
+    gap: 1rem;
+}
+
+.yt-comment-skeleton {
+    display: flex;
+    align-items: flex-start;
+    gap: 0.7rem;
+}
+
+.yt-comment-skeleton-avatar {
+    width: 34px;
+    height: 34px;
+    border-radius: 50%;
+    background: var(--bg-surface);
+    flex-shrink: 0;
+    animation: yt-comment-pulse 1.3s ease-in-out infinite;
+}
+
+.yt-comment-skeleton-lines {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 0.42rem;
+    padding-top: 0.15rem;
+}
+
+.yt-comment-skeleton-line {
+    height: 11px;
+    border-radius: 6px;
+    background: var(--bg-surface);
+    animation: yt-comment-pulse 1.3s ease-in-out infinite;
+}
+
+.yt-comment-skeleton-line.short {
+    width: 32%;
+}
+
+.yt-comment-skeleton-line.wide {
+    width: 92%;
+}
+
+.yt-comment-skeleton-line.medium {
+    width: 68%;
+}
+
+@keyframes yt-comment-pulse {
+    0%, 100% {
+        opacity: 0.55;
+    }
+    50% {
+        opacity: 1;
+    }
+}
+
+/* Responsive & Mobile Mode overrides for Shorts and Video Comments */
+@media (max-width: 960px) {
+    .shorts-stage-layout {
+        flex-wrap: wrap;
+    }
+    .yt-comments-panel.is-shorts-panel {
+        width: 100%;
+        max-width: 560px;
+        height: auto;
+        max-height: 52vh;
+        margin-top: 0.35rem;
+    }
+}
+
+[data-view-mode="mobile"] .shorts-stage-layout {
+    flex-wrap: wrap;
+}
+
+[data-view-mode="mobile"] .yt-comments-panel.is-shorts-panel {
+    width: 100%;
+    max-width: 100%;
+    height: auto;
+    max-height: 50vh;
+    margin-top: 0.35rem;
+    border-radius: 12px;
+}
+
+[data-view-mode="mobile"] .yt-comments-panel.is-video-panel {
+    margin-top: 0.75rem;
+}
+
+[data-view-mode="mobile"] .yt-comments-panel.is-video-panel .yt-comments-body {
+    max-height: 420px;
+}
+
+[data-view-mode="mobile"] .yt-comments-header {
+    padding: 0.65rem 0.8rem;
+}
+
+[data-view-mode="mobile"] .yt-comments-body {
+    padding: 0.75rem 0.8rem;
 }

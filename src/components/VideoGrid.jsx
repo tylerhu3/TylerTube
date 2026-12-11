@@ -53,8 +53,8 @@ export default function VideoGrid({
   const activeCardRef = useRef(null);
   const [failedPosters, setFailedPosters] = useState({});
 
-  const hasAnyWatchProgress = Object.values(watchProgress).some(
-    (entry) => entry && entry.time > 0
+  const hasAnyWatchProgress = Object.entries(watchProgress).some(
+    ([videoId, entry]) => !String(videoId).startsWith("yt_") && entry && entry.time > 0
   );
 
   const handlePosterError = (videoId) => {

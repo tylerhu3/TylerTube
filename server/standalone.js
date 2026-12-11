@@ -77,19 +77,29 @@ export function startDriveServer({
   const handleYouTube = createYouTubeHandler({ authStore, historyStore });
 
   const server = http.createServer(async (req, res) => {
-    const [pathname] = (req.url || "").split("?");
-    if (await handleAuth(req, res)) return;
-    if (await handleUserState(req, res)) return;
-    if (await handleVisitors(req, res)) return;
-    if (await handleUpload(req, res)) return;
-    if (await handleYouTube(req, res)) return;
-    if (pathname === "/healthz" && (req.method === "GET" || req.method === "HEAD")) {
-      res.writeHead(200, { "Content-Type": "text/plain" });
-      res.end(req.method === "HEAD" ? undefined : "ok\n");
-      return;
+    try {
+      const [pathname] = (req.url || "").split("?");
+      if (await handleAuth(req, res)) return;
+      if (await handleUserState(req, res)) return;
+      if (await handleVisitors(req, res)) return;
+      if (await handleUpload(req, res)) return;
+      if (await handleYouTube(req, res)) return;
+      if (pathname === "/healthz" && (req.method === "GET" || req.method === "HEAD")) {
+        res.writeHead(200, { "Content-Type": "text/plain" });
+        res.end(req.method === "HEAD" ? undefined : "ok\n");
+        return;
+      }
+      res.writeHead(404, { "Content-Type": "text/plain" });
+      res.end("Not found\n");
+    } catch (err) {
+      console.error(`[drive] unhandled request error (${req.method} ${req.url}): ${err?.stack || err}`);
+      if (!res.headersSent) {
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Internal server error" }));
+      } else if (!res.writableEnded) {
+        res.end();
+      }
     }
-    res.writeHead(404, { "Content-Type": "text/plain" });
-    res.end("Not found\n");
   });
 
   const wss = attachDriveWebSocketServer(server, videosDir);

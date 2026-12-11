@@ -37,9 +37,16 @@ function sh(cmd, cmdArgs, { allowFail = false, cwd = ROOT, shell = false } = {})
 // Rewrite macOS-specific paths/directives in nginx.conf for Windows Nginx.
 export function renderWindowsNginxConf(confText, repoRoot) {
   const normalizedRoot = repoRoot.replace(/\\/g, "/").replace(/\/+$/, "");
+  const needsQuotes = /[\s'"]/.test(normalizedRoot);
   return confText
     .replace(/^worker_processes\s+auto;/m, "worker_processes 1;")
-    .replaceAll("/Users/Shared/MyStreamingApp", normalizedRoot);
+    // Windows locks open file handles: open_file_cache prevents Vite builds from replacing dist/.
+    .replace(/^[ \t]*open_file_cache\s+[^;]+;/m, "    open_file_cache          off;")
+    .replace(/^[ \t]*open_file_cache_(?:valid|min_uses|errors)\s+[^;]+;\r?\n?/gm, "")
+    .replace(/\/Users\/Shared\/MyStreamingApp([^\s;]*)/g, (_, suffix) => {
+      const full = `${normalizedRoot}${suffix}`;
+      return needsQuotes ? `"${full.replace(/"/g, '\\"')}"` : full;
+    });
 }
 
 function findNginxDir() {
@@ -74,7 +81,7 @@ function findNodeProcessesMatching(substring) {
       "Select-Object ProcessId, CommandLine | ConvertTo-Json -Compress";
     const out = execFileSync(
       "powershell.exe",
-      ["-NoProfile", "-NonInteractive", "-Command", psCmd],
+      ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", psCmd],
       { encoding: "utf8", windowsHide: true }
     ).trim();
     if (!out) return [];

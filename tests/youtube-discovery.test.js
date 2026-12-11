@@ -7,7 +7,10 @@ import {
   pickRandomSearch,
   pickRandomSuggestedSearches,
   pickQueryForSection,
-  pickInitialShelves
+  pickInitialShelves,
+  buildTailoredShelves,
+  buildPersonalizedSuggestions,
+  shuffleArray
 } from "../src/data/youtubeDiscovery.js";
 import { formatViewCount } from "../src/utils/format.js";
 
@@ -73,4 +76,47 @@ test("formatViewCount formats counts compactly", () => {
   assert.equal(formatViewCount(1200), "1.2K views");
   assert.equal(formatViewCount(2000000), "2M views");
   assert.equal(formatViewCount(1460000000), "1.5B views");
+});
+
+test("buildTailoredShelves mixes personalized shelves with randomized mood sections", () => {
+  const shelves = buildTailoredShelves({
+    seedCreators: ["ColdFusion", "Sock Sensei"],
+    seedTopics: ["Ghost in the Shell", "DeepSeek"],
+    recentSearches: ["DJI Mini 5 Pro"],
+    count: 3,
+    rng: () => 0.3
+  });
+
+  assert.equal(shelves.length, 3);
+  const tailoredCount = shelves.filter((s) => s.isTailored).length;
+  assert.equal(tailoredCount, 2);
+  assert.ok(shelves.every((s) => s.id && s.title && s.activeQuery));
+  assert.ok(shelves[0].queryPool.length >= 3);
+
+  // Without user signals, falls back cleanly to standard mood shelves
+  const fallback = buildTailoredShelves({ count: 3, rng: () => 0.5 });
+  assert.equal(fallback.length, 3);
+  assert.equal(fallback.filter((s) => s.isTailored).length, 0);
+});
+
+test("buildPersonalizedSuggestions blends tailored interests with discovery picks and excludes duplicates", () => {
+  const chips = buildPersonalizedSuggestions({
+    seedCreators: ["ColdFusion", "Modest Pelican"],
+    seedTopics: ["Ghost in the Shell", "DeepSeek"],
+    recentSearches: ["DJI Mini 5 Pro"],
+    count: 9,
+    exclude: ["DeepSeek"],
+    rng: () => 0.4
+  });
+
+  assert.equal(chips.length, 9);
+  const lower = chips.map((c) => c.toLowerCase());
+  assert.equal(new Set(lower).size, 9);
+  assert.ok(!lower.includes("deepseek"));
+  assert.ok(lower.includes("coldfusion") || lower.includes("ghost in the shell"));
+
+  const original = [1, 2, 3, 4];
+  const shuffled = shuffleArray(original, () => 0.25);
+  assert.equal(shuffled.length, 4);
+  assert.deepEqual(original, [1, 2, 3, 4]);
 });
