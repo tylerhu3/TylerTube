@@ -17,6 +17,10 @@ import {
   parseBinaryMessage
 } from "./protocol";
 import {
+  AUDIO_CLOCK_STALL_SEC,
+  shouldRebuildOnResume
+} from "./pauseRecovery";
+import {
   WC_AUDIO_HORIZON_SEC,
   WC_AUDIO_LEAD_SEC,
   WC_CATCHUP_SEC,
@@ -60,9 +64,12 @@ export class WebCodecsEngine {
     this.hasAudio = true;
     this.awaitingReset = false;
     this.serverEnded = false;
+    this.serverHibernated = false;
     this.playbackEnded = false;
     this.fatalError = null;
     this.disconnected = false;
+    this.pingSeq = 0;
+    this.lastPongAt = 0;
     this.flushRequested = false;
     this.needKeyframe = true;
     this.encoded = [];
@@ -86,6 +93,9 @@ export class WebCodecsEngine {
     this.perfStartMs = 0;
     this.acOffset = null; // smoothed (ctx.currentTime - performance.now()) in seconds
     this.acLastPerf = 0;
+    this.audioClockStalled = false;
+    this.lastRawAudioTime = -1;
+    this.lastRawAudioMovePerf = 0;
     this.frozenSec = 0;
     this.buffering = true;
     this.audioGap = false;
@@ -219,8 +229,15 @@ export class WebCodecsEngine {
       this.cb.onControl?.(msg);
       return;
     }
+    if (msg.type === "pong") {
+      this.lastPongAt = Date.now();
+      this.cb.onPong?.(msg.id ?? null, this.lastPongAt);
+      return;
+    }
     if (msg.type === "meta" || msg.type === "reset") {
       this.startNewStream(msg);
+    } else if (msg.type === "hibernated") {
+      this.serverHibernated = true;
     } else if (msg.type === "ended") {
       this.serverEnded = true;
     } else if (msg.type === "error") {
@@ -235,10 +252,14 @@ export class WebCodecsEngine {
 
   startNewStream(msg) {
     this.awaitingReset = false;
+    this.serverHibernated = false;
     this.fatalError = null;
     this.flushMedia();
     this.serverEnded = false;
     this.playbackEnded = false;
+    this.audioClockStalled = false;
+    this.lastRawAudioTime = -1;
+    this.lastRawAudioMovePerf = 0;
     if (typeof msg.hasAudio === "boolean") this.hasAudio = msg.hasAudio;
     this.cb.onAudioLockChange?.(this.isAudioLocked());
     const q = parseInt(msg.quality, 10);
@@ -466,12 +487,15 @@ export class WebCodecsEngine {
     const useAudio =
       this.hasAudio &&
       !this.audioGap &&
+      !this.audioClockStalled &&
       this.audioRunning() &&
       this.audioEndSec() > atSec + 0.02;
     this.running = true;
     if (useAudio) {
       this.clockMode = "audio";
       this.acOffset = null;
+      this.lastRawAudioTime = this.audioCtx.currentTime;
+      this.lastRawAudioMovePerf = performance.now() / 1000;
       this.anchorCtx = this.audioClockNow() + WC_AUDIO_LEAD_SEC - atSec;
     } else {
       this.clockMode = "perf";
@@ -600,6 +624,7 @@ export class WebCodecsEngine {
         this.drawFrame(f);
         f.close();
         this.presentedSinceReset = true;
+        this.cb.onPreviewFrame?.();
       }
       return;
     }
@@ -692,8 +717,22 @@ export class WebCodecsEngine {
 
     if (this.running) {
       this.pruneAudio(clockSec);
-      // Audio locked/interrupted mid-play → continue on the performance clock.
-      if (this.clockMode === "audio" && !this.audioRunning()) {
+      if (this.audioCtx && this.audioRunning()) {
+        const rawAudio = this.audioCtx.currentTime;
+        const perfSec = now / 1000;
+        if (this.lastRawAudioTime < 0 || rawAudio > this.lastRawAudioTime + 1e-6) {
+          this.lastRawAudioTime = rawAudio;
+          this.lastRawAudioMovePerf = perfSec;
+          if (this.audioClockStalled) this.audioClockStalled = false;
+        } else if (
+          this.clockMode === "audio" &&
+          perfSec - this.lastRawAudioMovePerf >= AUDIO_CLOCK_STALL_SEC
+        ) {
+          this.audioClockStalled = true;
+        }
+      }
+      // Audio locked/interrupted/stalled mid-play → continue on the performance clock.
+      if (this.clockMode === "audio" && (!this.audioRunning() || this.audioClockStalled)) {
         const t = clockSec;
         this.freezeClock(t);
         this.startClock(t);
@@ -701,6 +740,7 @@ export class WebCodecsEngine {
         this.clockMode === "perf" &&
         this.hasAudio &&
         !this.audioGap &&
+        !this.audioClockStalled &&
         this.audioRunning() &&
         audioAhead > 0.3
       ) {
@@ -796,20 +836,62 @@ export class WebCodecsEngine {
     return true;
   }
 
-  // Also tells the server (pause → SIGSTOP ffmpeg), except after "ended": then there is no
-  // ffmpeg and a "resume" would restart the stream from 0 while the buffer is still playing.
-  setPaused(paused) {
-    if (this.paused === paused) return;
+  // Also tells the server (pause → SIGSTOP / pipe pause + hibernation timer), except after
+  // "ended": then there is no ffmpeg and a "resume" would restart from 0 while the buffer plays.
+  // Optional mediaTimeSec lets the server seek to the exact paused timestamp if hibernated.
+  setPaused(paused, mediaTimeSec = null) {
+    if (this.paused === paused) return true;
     this.paused = paused;
-    if (!this.serverEnded) this.send({ type: paused ? "pause" : "resume" });
+    const payload = { type: paused ? "pause" : "resume" };
+    if (mediaTimeSec !== null && mediaTimeSec !== undefined && Number.isFinite(Number(mediaTimeSec))) {
+      payload.currentTime = Number(mediaTimeSec);
+    }
     if (paused) {
+      if (!this.serverEnded) this.send(payload);
       if (this.running) this.freezeClock();
       this.startTargetSec = WC_START_BUFFER_SEC;
       this.setBuffering(false);
-    } else {
-      this.unlockAudio();
-      this.updateState();
+      return true;
     }
+
+    this.unlockAudio();
+    if (!this.serverEnded) {
+      if (this.serverHibernated) {
+        if (!this.send(payload)) return false;
+        this.serverHibernated = false;
+        this.awaitingReset = true;
+        this.streamGen += 1;
+        this.freezeClock(0);
+        this.flushMedia();
+        this.setBuffering(true);
+        return true;
+      }
+      if (!this.send(payload)) return false;
+    }
+    this.updateState();
+    return true;
+  }
+
+  sendPing() {
+    const id = ++this.pingSeq;
+    const sent = this.send({ type: "ping", id });
+    return { sent, id, at: Date.now() };
+  }
+
+  canResumeInPlace() {
+    const decoderState = this.decoder
+      ? this.decoder.state
+      : this.streamGen > 0
+        ? "none"
+        : "configured";
+    const audioState = this.audioCtx ? this.audioCtx.state : "unavailable";
+    return !shouldRebuildOnResume({
+      connected: this.isConnected(),
+      fatalError: this.fatalError,
+      decoderState,
+      audioState,
+      hasAudio: this.hasAudio
+    });
   }
 
   setVolume(volume, muted) {
@@ -938,6 +1020,8 @@ export class WebCodecsEngine {
       streamTimeSec: clockSec,
       buffering: this.buffering,
       audioGap: this.audioGap,
+      audioClockStalled: this.audioClockStalled,
+      serverHibernated: this.serverHibernated,
       fatalError: this.fatalError,
       disconnected: this.disconnected
     };

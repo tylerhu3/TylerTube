@@ -23,20 +23,40 @@ import {
 import {
   AnnexBSplitter,
   PcmCoalescer,
+  WC_LOCAL_PAUSE_HIBERNATE_MS,
   WC_MAX_AHEAD_SEC,
   WC_RESUME_AHEAD_SEC,
+  WC_WS_PING_MS,
+  WC_YOUTUBE_PAUSE_HIBERNATE_MS,
+  WC_YT_FORCE_REFRESH_PAUSE_MS,
   buildWebCodecsFfmpegArgs,
+  clampSeekTime,
   frameTimestampUs,
   normalizeFpsRequest,
   packAudioMessage,
   packVideoMessage,
   pickSourceFps,
   resolveOutputFps,
+  resolveResumeSeek,
+  shouldForceRefreshYouTubeOnResume,
   webCodecsVideoParams
 } from "./webcodecs-stream.js";
 
-export function attachDriveWebSocketServer(httpServer, videosDir) {
+export function attachDriveWebSocketServer(httpServer, videosDir, options = {}) {
   if (!httpServer) return null;
+
+  const pingIntervalMs =
+    options.pingIntervalMs !== undefined ? options.pingIntervalMs : WC_WS_PING_MS;
+  const localHibernateMs =
+    options.localHibernateMs !== undefined ? options.localHibernateMs : WC_LOCAL_PAUSE_HIBERNATE_MS;
+  const youtubeHibernateMs =
+    options.youtubeHibernateMs !== undefined
+      ? options.youtubeHibernateMs
+      : WC_YOUTUBE_PAUSE_HIBERNATE_MS;
+  const youtubeForceRefreshPauseMs =
+    options.youtubeForceRefreshPauseMs !== undefined
+      ? options.youtubeForceRefreshPauseMs
+      : WC_YT_FORCE_REFRESH_PAUSE_MS;
 
   const wss = new WebSocketServer({
     noServer: true,
@@ -86,13 +106,114 @@ export function attachDriveWebSocketServer(httpServer, videosDir) {
     let currentSeek = Math.max(0, initialSeek);
     let loopEnabled = Boolean(initialLoop);
     let isPaused = false;
+    let isHibernated = false;
+    let pausedAt = 0;
+    let lastPlayedSec = 0;
     let activeFfmpeg = null;
     let activeYtDlp = null;
     let pauseHoldTimer = null;
+    let hibernateTimer = null;
+    let wsPingTimer = null;
+    let missedPongs = 0;
     let drainInterval = null;
     let syncPipes = null;
     let wsClosed = false;
     let streamSeq = 0;
+
+    function clearHibernateTimer() {
+      if (hibernateTimer) {
+        clearTimeout(hibernateTimer);
+        hibernateTimer = null;
+      }
+    }
+
+    function clearWsPingTimer() {
+      if (wsPingTimer) {
+        clearInterval(wsPingTimer);
+        wsPingTimer = null;
+      }
+    }
+
+    function killActiveFfmpeg() {
+      syncPipes = null;
+      if (drainInterval) {
+        clearInterval(drainInterval);
+        drainInterval = null;
+      }
+      if (pauseHoldTimer) {
+        clearTimeout(pauseHoldTimer);
+        pauseHoldTimer = null;
+      }
+      if (activeYtDlp) {
+        const ytdl = activeYtDlp;
+        activeYtDlp = null;
+        try {
+          ytdl.stdout?.removeAllListeners();
+          ytdl.stdout?.destroy();
+        } catch {
+          // Ignore
+        }
+        try {
+          ytdl.kill("SIGKILL");
+        } catch {
+          // Ignore
+        }
+      }
+      if (activeFfmpeg) {
+        const proc = activeFfmpeg;
+        activeFfmpeg = null;
+        try {
+          proc.stdout.removeAllListeners("data");
+          if (proc.stdio[3]) proc.stdio[3].removeAllListeners("data");
+        } catch {
+          // Ignore
+        }
+        try {
+          proc.removeAllListeners("close");
+        } catch {
+          // Ignore
+        }
+        try {
+          proc.kill("SIGKILL");
+        } catch {
+          // Ignore
+        }
+      }
+    }
+
+    function cleanupConnection() {
+      wsClosed = true;
+      clearHibernateTimer();
+      clearWsPingTimer();
+      killActiveFfmpeg();
+    }
+
+    ws.on("pong", () => {
+      missedPongs = 0;
+    });
+    ws.on("close", cleanupConnection);
+    ws.on("error", cleanupConnection);
+
+    if (pingIntervalMs > 0) {
+      wsPingTimer = setInterval(() => {
+        if (wsClosed || ws.readyState !== 1) return;
+        if (missedPongs >= 2) {
+          try {
+            ws.terminate();
+          } catch {
+            // Ignore
+          }
+          return;
+        }
+        missedPongs += 1;
+        try {
+          ws.ping();
+        } catch {
+          // Ignore
+        }
+      }, pingIntervalMs);
+      wsPingTimer.unref?.();
+    }
 
     const isYouTube = isYouTubeTarget(rawTarget);
     const youtubeId = isYouTube ? extractYouTubeVideoId(rawTarget) : null;
@@ -163,51 +284,18 @@ export function attachDriveWebSocketServer(httpServer, videosDir) {
       }
     }
 
-    function killActiveFfmpeg() {
-      syncPipes = null;
-      if (drainInterval) {
-        clearInterval(drainInterval);
-        drainInterval = null;
-      }
-      if (pauseHoldTimer) {
-        clearTimeout(pauseHoldTimer);
-        pauseHoldTimer = null;
-      }
-      if (activeYtDlp) {
-        const ytdl = activeYtDlp;
-        activeYtDlp = null;
-        try {
-          ytdl.stdout?.removeAllListeners();
-          ytdl.stdout?.destroy();
-        } catch {
-          // Ignore
-        }
-        try {
-          ytdl.kill("SIGKILL");
-        } catch {
-          // Ignore
-        }
-      }
-      if (activeFfmpeg) {
-        const proc = activeFfmpeg;
-        activeFfmpeg = null;
-        try {
-          proc.stdout.removeAllListeners("data");
-          if (proc.stdio[3]) proc.stdio[3].removeAllListeners("data");
-        } catch {
-          // Ignore
-        }
-        try {
-          proc.removeAllListeners("close");
-        } catch {
-          // Ignore
-        }
-        try {
-          proc.kill("SIGKILL");
-        } catch {
-          // Ignore
-        }
-      }
+    function scheduleHibernate() {
+      clearHibernateTimer();
+      const delayMs = isYouTube ? youtubeHibernateMs : localHibernateMs;
+      if (!isPaused || wsClosed || isHibernated || !activeFfmpeg || !(delayMs > 0)) return;
+      hibernateTimer = setTimeout(() => {
+        hibernateTimer = null;
+        if (!isPaused || wsClosed) return;
+        isHibernated = true;
+        killActiveFfmpeg();
+        sendJson({ type: "hibernated", seekTime: currentSeek });
+      }, delayMs);
+      hibernateTimer.unref?.();
     }
 
     sendJson({
@@ -221,11 +309,14 @@ export function attachDriveWebSocketServer(httpServer, videosDir) {
       ...webCodecsInfo()
     });
 
-    function doStream(streamUrl, isReset) {
+    function doStream(streamUrl, isReset, extraOpts = {}) {
       const mySeq = ++streamSeq;
+      clearHibernateTimer();
+      isHibernated = false;
+      lastPlayedSec = 0;
       killActiveFfmpeg();
       if (wsClosed) return;
-      doStreamWebCodecs(streamUrl, isReset, { mySeq });
+      doStreamWebCodecs(streamUrl, isReset, { mySeq, ...extraOpts });
     }
 
     // WebCodecs variant of doStream: H.264 Annex-B (stdout) + PCM (fd 3) → binary frames.
@@ -393,7 +484,15 @@ export function attachDriveWebSocketServer(httpServer, videosDir) {
                   } catch {
                     // Ignore
                   }
+                  if (activeYtDlp) {
+                    try {
+                      activeYtDlp.kill("SIGSTOP");
+                    } catch {
+                      // Ignore
+                    }
+                  }
                 }
+                scheduleHibernate();
               }
             }, 30);
           }
@@ -424,7 +523,10 @@ export function attachDriveWebSocketServer(httpServer, videosDir) {
           }
           const now = Date.now();
           if (lastTick) {
-            if (!isPaused) playedSec += (now - lastTick) / 1000;
+            if (!isPaused) {
+              playedSec += (now - lastTick) / 1000;
+              lastPlayedSec = playedSec;
+            }
             lastTick = now;
           }
           let changed = false;
@@ -453,6 +555,9 @@ export function attachDriveWebSocketServer(httpServer, videosDir) {
             const lastPcm = pcm.flush();
             if (lastPcm) sendBinary(packAudioMessage(lastPcm));
             activeFfmpeg = null;
+            clearHibernateTimer();
+            isHibernated = false;
+            pausedAt = 0;
             if (pauseHoldTimer) {
               clearTimeout(pauseHoldTimer);
               pauseHoldTimer = null;
@@ -523,8 +628,26 @@ export function attachDriveWebSocketServer(httpServer, videosDir) {
       }
       if (!msg || !msg.type) return;
 
-      if (msg.type === "pause") {
+      if (msg.type === "ping") {
+        sendJson({ type: "pong", id: msg.id ?? null });
+      } else if (msg.type === "pause") {
+        const wasPaused = isPaused;
         isPaused = true;
+        if (!pausedAt) pausedAt = Date.now();
+        if (
+          msg.currentTime !== undefined &&
+          msg.currentTime !== null &&
+          Number.isFinite(Number(msg.currentTime))
+        ) {
+          currentSeek = clampSeekTime(msg.currentTime, duration);
+        } else if (!wasPaused && activeFfmpeg) {
+          currentSeek = resolveResumeSeek({
+            currentSeek,
+            playedSec: lastPlayedSec,
+            speed: currentSpeed,
+            duration
+          });
+        }
         if (pauseHoldTimer) {
           clearTimeout(pauseHoldTimer);
           pauseHoldTimer = null;
@@ -556,13 +679,26 @@ export function attachDriveWebSocketServer(httpServer, videosDir) {
             }
           }
         }
+        scheduleHibernate();
       } else if (msg.type === "resume") {
+        clearHibernateTimer();
+        const pauseDurationMs = pausedAt ? Date.now() - pausedAt : 0;
+        pausedAt = 0;
+        const wasHibernated = isHibernated;
+        isHibernated = false;
         isPaused = false;
         if (pauseHoldTimer) {
           clearTimeout(pauseHoldTimer);
           pauseHoldTimer = null;
         }
-        if (activeFfmpeg) {
+        if (
+          msg.currentTime !== undefined &&
+          msg.currentTime !== null &&
+          Number.isFinite(Number(msg.currentTime))
+        ) {
+          currentSeek = clampSeekTime(msg.currentTime, duration);
+        }
+        if (!wasHibernated && activeFfmpeg) {
           if (process.platform === "win32") {
             if (syncPipes) {
               syncPipes();
@@ -592,27 +728,23 @@ export function attachDriveWebSocketServer(httpServer, videosDir) {
           if (duration > 0 && currentSeek >= duration - 0.5) {
             currentSeek = 0;
           }
-          doStream(streamSource, true);
+          const forceRefresh =
+            isYouTube &&
+            shouldForceRefreshYouTubeOnResume(pauseDurationMs, youtubeForceRefreshPauseMs);
+          if (forceRefresh) invalidateYouTubeCache(youtubeId);
+          doStream(streamSource, true, { forceRefresh });
         }
       } else if (msg.type === "seek") {
         let target = parseFloat(msg.time);
         if (!Number.isFinite(target)) return;
-        if (duration > 0) {
-          target = Math.max(0, Math.min(duration - 0.1, target));
-        } else {
-          target = Math.max(0, target);
-        }
-        currentSeek = target;
+        currentSeek = clampSeekTime(target, duration);
         doStream(streamSource, true);
       } else if (msg.type === "speed") {
         const spd = parseFloat(msg.speed);
         if (!Number.isFinite(spd)) return;
         currentSpeed = Math.max(0.25, Math.min(2.0, spd));
         if (Number.isFinite(msg.currentTime)) {
-          currentSeek =
-            duration > 0
-              ? Math.max(0, Math.min(duration - 0.1, parseFloat(msg.currentTime)))
-              : Math.max(0, parseFloat(msg.currentTime));
+          currentSeek = clampSeekTime(msg.currentTime, duration);
         }
         doStream(streamSource, true);
       } else if (msg.type === "quality") {
@@ -620,10 +752,7 @@ export function attachDriveWebSocketServer(httpServer, videosDir) {
         if (!qualMap[q]) return;
         currentQuality = q;
         if (Number.isFinite(msg.currentTime)) {
-          currentSeek =
-            duration > 0
-              ? Math.max(0, Math.min(duration - 0.1, parseFloat(msg.currentTime)))
-              : Math.max(0, parseFloat(msg.currentTime));
+          currentSeek = clampSeekTime(msg.currentTime, duration);
         }
         doStream(streamSource, true);
       } else if (msg.type === "fps") {
@@ -631,25 +760,12 @@ export function attachDriveWebSocketServer(httpServer, videosDir) {
         if (msg.fps !== "source" && !Number.isFinite(Number(msg.fps))) return;
         requestedFps = normalizeFpsRequest(msg.fps);
         if (Number.isFinite(msg.currentTime)) {
-          currentSeek =
-            duration > 0
-              ? Math.max(0, Math.min(duration - 0.1, parseFloat(msg.currentTime)))
-              : Math.max(0, parseFloat(msg.currentTime));
+          currentSeek = clampSeekTime(msg.currentTime, duration);
         }
         doStream(streamSource, true);
       } else if (msg.type === "loop") {
         loopEnabled = Boolean(msg.loop);
       }
-    });
-
-    ws.on("close", () => {
-      wsClosed = true;
-      killActiveFfmpeg();
-    });
-
-    ws.on("error", () => {
-      wsClosed = true;
-      killActiveFfmpeg();
     });
   });
 

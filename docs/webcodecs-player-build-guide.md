@@ -510,7 +510,7 @@ Media time shown to the user: `min(duration, seekBase + max(0, streamSec) * spee
 ## 5. Adaptive frame rate ("Auto")
 
 Optional but valuable on weak devices (car, phones). Setting values: `"auto" | "source" | 60 |
-30 | 24` (default 24 in TylerTube; persist in localStorage).
+30 | 24` (default 30 in TylerTube; persist in localStorage).
 
 - **Ladder** from `meta.fpsCap`: `[cap, cap/2, cap/4, …]` while ≥ 12 (60→30→15, 24→12,
   59.94→29.97→14.985). Rung 0 is requested as `"source"`.

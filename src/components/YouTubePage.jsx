@@ -402,6 +402,8 @@ export default function YouTubePage({
   auth = null,
   initialTab = null,
   onConsumeInitialTab,
+  externalSearchRequest = null,
+  onConsumeExternalSearch,
   youtubeHistory = [],
   youtubeHistorySync = {},
   onSyncYouTubeHistory,
@@ -426,7 +428,10 @@ export default function YouTubePage({
     initialRandomRef.current = pickRandomSearch(readLastExploreQuery());
   }
 
-  const [activeTab, setActiveTab] = useState(initialTab || "forYou"); // "forYou" | "explore" | "subscriptions" | "liked" | "playlists" | "saved" | "recent"
+  const hasInitialExternalSearchRef = useRef(Boolean(externalSearchRequest?.query?.trim()));
+  const [activeTab, setActiveTab] = useState(
+    initialTab || (hasInitialExternalSearchRef.current ? "explore" : "forYou")
+  ); // "forYou" | "explore" | "subscriptions" | "liked" | "playlists" | "saved" | "recent"
   const [query, setQuery] = useState("");
   const [activeSearchQuery, setActiveSearchQuery] = useState(initialRandomRef.current);
   const [searchContextLabel, setSearchContextLabel] = useState("🎲 Random Landing Pick");
@@ -952,7 +957,9 @@ export default function YouTubePage({
   );
 
   // Every visit to the YouTube page loads a freshly randomized, tailored feed + discovery shelves
+  // (skipped when arriving directly from a navbar YouTube search so it doesn't overwrite search results)
   useEffect(() => {
+    if (hasInitialExternalSearchRef.current) return;
     loadTailoredFeed({ refresh: false, hydrateDiscoveryShelves: true });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -1313,7 +1320,10 @@ export default function YouTubePage({
     setActiveTab(tab);
     setFeedError(null);
     if (tab === "forYou") {
-      loadTailoredFeed({ refresh: false, hydrateDiscoveryShelves: false });
+      loadTailoredFeed({
+        refresh: false,
+        hydrateDiscoveryShelves: Object.keys(shelfData).length === 0
+      });
     } else if (tab === "explore") {
       if (results.length === 0 && !isLoading) {
         const nextQuery = pickRandomSearch(activeSearchQuery || readLastExploreQuery());
@@ -1333,65 +1343,90 @@ export default function YouTubePage({
     }
   };
 
-  const handlePlayDirectUrl = async (urlOrId) => {
-    const raw = String(urlOrId || query).trim();
-    if (!raw) return;
+  const handlePlayDirectUrl = useCallback(
+    async (urlOrId) => {
+      const raw = String(urlOrId || "").trim();
+      if (!raw) return;
 
-    setIsUrlDirectPlaying(true);
-    setError(null);
+      setIsUrlDirectPlaying(true);
+      setError(null);
 
-    try {
-      const res = await fetch(`/api/youtube/info?v=${encodeURIComponent(raw)}`);
-      if (!res.ok) {
-        const errJson = await res.json().catch(() => ({}));
-        throw new Error(errJson.error || "Failed to resolve YouTube video");
+      try {
+        const res = await fetch(`/api/youtube/info?v=${encodeURIComponent(raw)}`);
+        if (!res.ok) {
+          const errJson = await res.json().catch(() => ({}));
+          throw new Error(errJson.error || "Failed to resolve YouTube video");
+        }
+        const info = await res.json();
+        const videoObj = {
+          id: `yt_${info.id}`,
+          ytId: info.id,
+          title: info.title,
+          author: info.author || "YouTube",
+          duration: info.duration || 0,
+          viewCount: Number(info.viewCount) || 0,
+          uploadDate: info.uploadDate || "",
+          description: info.description || "",
+          src: `yt:${info.id}`,
+          poster: info.thumbnail,
+          course: "YouTube",
+          section: info.author || "YouTube",
+          isYouTube: true
+        };
+        onSelectYouTubeVideo?.(videoObj);
+      } catch (err) {
+        setError(err.message || "Could not play YouTube URL");
+      } finally {
+        setIsUrlDirectPlaying(false);
       }
-      const info = await res.json();
-      const videoObj = {
-        id: `yt_${info.id}`,
-        ytId: info.id,
-        title: info.title,
-        author: info.author || "YouTube",
-        duration: info.duration || 0,
-        viewCount: Number(info.viewCount) || 0,
-        uploadDate: info.uploadDate || "",
-        description: info.description || "",
-        src: `yt:${info.id}`,
-        poster: info.thumbnail,
-        course: "YouTube",
-        section: info.author || "YouTube",
-        isYouTube: true
-      };
-      onSelectYouTubeVideo?.(videoObj);
-    } catch (err) {
-      setError(err.message || "Could not play YouTube URL");
-    } finally {
-      setIsUrlDirectPlaying(false);
-    }
-  };
+    },
+    [onSelectYouTubeVideo]
+  );
 
   const detectedPlaylistId = useMemo(() => extractPlaylistIdFromInput(query), [query]);
 
+  const executeSearchInput = useCallback(
+    (rawInput, { scrollToResults = false } = {}) => {
+      const clean = String(rawInput || "").trim();
+      if (!clean) return;
+      setQuery(clean);
+
+      const playlistId = extractPlaylistIdFromInput(clean);
+      if (playlistId) {
+        let autoPlayVideoId = null;
+        try {
+          const parsed = new URL(clean.includes("://") ? clean : `https://${clean}`);
+          const v = parsed.searchParams.get("v");
+          if (v && /^[a-zA-Z0-9_-]{11}$/.test(v)) autoPlayVideoId = v;
+        } catch {
+          // Ignore URL parse error
+        }
+        handleOpenYouTubePlaylist(clean, { source: "auto", autoPlayVideoId });
+      } else if (isLikelyYouTubeUrl(clean)) {
+        handlePlayDirectUrl(clean);
+      } else {
+        setActiveTab("explore");
+        performSearch(clean, { saveToHistory: true, contextLabel: "" });
+        if (scrollToResults && resultsSectionRef.current) {
+          resultsSectionRef.current.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
+      }
+    },
+    [handleOpenYouTubePlaylist, handlePlayDirectUrl, performSearch]
+  );
+
+  const lastExternalSearchIdRef = useRef(null);
+  useEffect(() => {
+    if (!externalSearchRequest?.id || !externalSearchRequest?.query) return;
+    if (lastExternalSearchIdRef.current === externalSearchRequest.id) return;
+    lastExternalSearchIdRef.current = externalSearchRequest.id;
+    executeSearchInput(externalSearchRequest.query, { scrollToResults: true });
+    onConsumeExternalSearch?.();
+  }, [externalSearchRequest, executeSearchInput, onConsumeExternalSearch]);
+
   const handleSubmit = (e) => {
     e.preventDefault();
-    if (!query.trim()) return;
-
-    if (detectedPlaylistId) {
-      let autoPlayVideoId = null;
-      try {
-        const parsed = new URL(query.includes("://") ? query.trim() : `https://${query.trim()}`);
-        const v = parsed.searchParams.get("v");
-        if (v && /^[a-zA-Z0-9_-]{11}$/.test(v)) autoPlayVideoId = v;
-      } catch {
-        // Ignore URL parse error
-      }
-      handleOpenYouTubePlaylist(query, { source: "auto", autoPlayVideoId });
-    } else if (isLikelyYouTubeUrl(query)) {
-      handlePlayDirectUrl(query);
-    } else {
-      setActiveTab("explore");
-      performSearch(query, { saveToHistory: true, contextLabel: "" });
-    }
+    executeSearchInput(query);
   };
 
   const handleSurpriseMe = () => {

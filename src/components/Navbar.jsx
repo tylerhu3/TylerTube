@@ -7,6 +7,7 @@ const PAGE_LABELS = { home: "Library", history: "History", favorites: "Favorites
 export default function Navbar({
   searchQuery,
   onSearchChange,
+  onSearchSubmit,
   isTheaterMode,
   onToggleTheater,
   isSidePlayer,
@@ -70,8 +71,15 @@ export default function Navbar({
 
   const handleSearchInput = (val) => {
     onSearchChange(val);
-    if (val && currentPage !== "home") {
-      onNavigate?.("home");
+  };
+
+  const handleSearchSubmit = (e) => {
+    e.preventDefault();
+    const clean = String(searchQuery || "").trim();
+    if (!clean) return;
+    onSearchSubmit?.(clean);
+    if (isMobileMode) {
+      setMobileSearchOpen(false);
     }
   };
 
@@ -131,12 +139,13 @@ export default function Navbar({
 
         <div className="header-actions">
           {!isMobileMode ? (
-            <div className="desktop-search-wrapper">
+            <form className="desktop-search-wrapper" onSubmit={handleSearchSubmit} role="search">
               <input
                 type="search"
                 id="searchInput"
-                placeholder="Search library..."
-                aria-label="Search library"
+                className={searchQuery ? "has-query" : ""}
+                placeholder="Search YouTube..."
+                aria-label="Search YouTube"
                 value={searchQuery}
                 onChange={(e) => handleSearchInput(e.target.value)}
               />
@@ -151,7 +160,28 @@ export default function Navbar({
                   ✕
                 </button>
               )}
-            </div>
+              <button
+                type="submit"
+                className="search-submit-btn"
+                title="Search YouTube"
+                aria-label="Search YouTube"
+              >
+                <svg
+                  width="15"
+                  height="15"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2.2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <circle cx="11" cy="11" r="8" />
+                  <line x1="21" y1="21" x2="16.65" y2="16.65" />
+                </svg>
+              </button>
+            </form>
           ) : (
             <button
               type="button"
@@ -159,8 +189,8 @@ export default function Navbar({
                 mobileSearchOpen || searchQuery ? "active" : ""
               }`}
               onClick={() => setMobileSearchOpen((prev) => !prev)}
-              title="Search library"
-              aria-label="Toggle search bar"
+              title="Search YouTube"
+              aria-label="Toggle YouTube search bar"
             >
               <svg
                 width="17"
@@ -349,8 +379,8 @@ export default function Navbar({
       </div>
 
       {/* Expandable Search Bar in Mobile Mode */}
-      {isMobileMode && (mobileSearchOpen || searchQuery) && (
-        <div className="mobile-search-bar">
+      {isMobileMode && mobileSearchOpen && (
+        <form className="mobile-search-bar" onSubmit={handleSearchSubmit} role="search">
           <div className="mobile-search-input-wrap">
             <svg
               width="16"
@@ -371,8 +401,8 @@ export default function Navbar({
               ref={mobileSearchInputRef}
               type="search"
               className="mobile-search-input"
-              placeholder="Search videos, courses, or sections..."
-              aria-label="Search library"
+              placeholder="Search YouTube or paste link..."
+              aria-label="Search YouTube"
               value={searchQuery}
               onChange={(e) => handleSearchInput(e.target.value)}
             />
@@ -388,6 +418,13 @@ export default function Navbar({
             )}
           </div>
           <button
+            type="submit"
+            className="mobile-search-submit"
+            disabled={!searchQuery.trim()}
+          >
+            Search
+          </button>
+          <button
             type="button"
             className="mobile-search-close"
             onClick={() => {
@@ -396,7 +433,7 @@ export default function Navbar({
           >
             Done
           </button>
-        </div>
+        </form>
       )}
     </header>
   );

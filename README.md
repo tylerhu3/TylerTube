@@ -206,7 +206,7 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.tylertube.drive.plis
 
 The plist assumes Homebrew's `/opt/homebrew/bin/node`; if `which node` says otherwise (nvm, Volta), edit `ProgramArguments` before installing. Check it with `curl http://127.0.0.1:5180/healthz` (→ `ok`); logs go to `/tmp/tylertube-drive.log`. After pulling server changes, restart it with `launchctl kickstart -k gui/$(id -u)/com.tylertube.drive`. Set `DRIVE_PORT` to use another port (and update `nginx.conf` to match).
 
-The WebCodecs player streams at 24 fps by default. Pick Auto (adapts to the device), Source, 60 or 30 in the player's settings menu; the choice is remembered per browser.
+The WebCodecs player streams at 30 fps by default. Pick Auto (adapts to the device), Source, 60 or 24 in the player's settings menu; the choice is remembered per browser.
 
 ### 5. Stream on Your Mac & Home Network
 

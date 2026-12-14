@@ -19,6 +19,51 @@ export const WC_AUDIO_CHANNELS = 1;
 // Server-side flow control: stop reading ffmpeg once this much media is in flight to the client.
 export const WC_MAX_AHEAD_SEC = 30;
 export const WC_RESUME_AHEAD_SEC = 25;
+// WebSocket keepalive & idle-pause hibernation tuning.
+// Keeping pings below Cloudflare's ~100s idle timeout avoids spurious drops, while hibernating
+// long-paused ffmpeg processes frees resources and avoids stale YouTube CDN connections.
+export const WC_WS_PING_MS = 25_000;
+export const WC_LOCAL_PAUSE_HIBERNATE_MS = 120_000;
+export const WC_YOUTUBE_PAUSE_HIBERNATE_MS = 45_000;
+export const WC_YT_FORCE_REFRESH_PAUSE_MS = 30 * 60 * 1000;
+
+// Clamp a seek/resume timestamp to valid stream bounds.
+export function clampSeekTime(timeSec, duration = 0) {
+  const t = Number(timeSec);
+  if (!Number.isFinite(t) || t <= 0) return 0;
+  const dur = Number(duration);
+  if (Number.isFinite(dur) && dur > 0) {
+    return Math.max(0, Math.min(Math.max(0, dur - 0.1), t));
+  }
+  return t;
+}
+
+// Compute the timestamp to resume from when pausing/hibernating/resuming.
+// Prefers an explicit client-reported currentTime; falls back to the server's wall-clock estimate.
+export function resolveResumeSeek({
+  requestedTime,
+  currentSeek = 0,
+  playedSec = 0,
+  speed = 1,
+  duration = 0
+} = {}) {
+  const req = Number(requestedTime);
+  if (requestedTime !== null && requestedTime !== undefined && requestedTime !== "" && Number.isFinite(req)) {
+    return clampSeekTime(req, duration);
+  }
+  const base = Number.isFinite(Number(currentSeek)) ? Number(currentSeek) : 0;
+  const played = Number.isFinite(Number(playedSec)) && Number(playedSec) > 0 ? Number(playedSec) : 0;
+  const spd = Number.isFinite(Number(speed)) && Number(speed) > 0 ? Number(speed) : 1;
+  return clampSeekTime(base + played * spd, duration);
+}
+
+// Whether a YouTube resume after a long pause should proactively bypass cached CDN URLs.
+export function shouldForceRefreshYouTubeOnResume(
+  pauseDurationMs,
+  thresholdMs = WC_YT_FORCE_REFRESH_PAUSE_MS
+) {
+  return Number.isFinite(pauseDurationMs) && pauseDurationMs >= thresholdMs;
+}
 
 // H.264 Constrained Baseline. Bitrates are for 30 fps; the level is picked from frame size
 // *and* macroblock rate (720p60 needs 3.2, 1080p60 needs 4.2). The codec string is sent to the

@@ -23,7 +23,7 @@ export const BUFFER_OPTIONS = [
 ];
 
 // Frame-rate setting: "auto" (adaptive), "source" (every source frame, max 60) or a cap.
-// The server never outputs more than the source rate, whatever is chosen. Default is a 24 fps
+// The server never outputs more than the source rate, whatever is chosen. Default is a 30 fps
 // cap (DEFAULT_FPS_SETTING); "auto" stays selectable.
 export const FPS_OPTIONS = [
   { value: "auto", label: "Auto" },
@@ -34,7 +34,7 @@ export const FPS_OPTIONS = [
 ];
 
 // Used when nothing (or an unknown value) is stored.
-export const DEFAULT_FPS_SETTING = 24;
+export const DEFAULT_FPS_SETTING = 30;
 
 // Stored setting string → option value (DEFAULT_FPS_SETTING when missing/unknown).
 export function parseFpsSetting(raw) {

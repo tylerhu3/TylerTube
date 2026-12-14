@@ -120,13 +120,23 @@
     background: var(--bg-input);
     border: 1px solid var(--input-border);
     color: var(--text-main);
-    padding: 0.45rem 2rem 0.45rem 1rem;
+    padding: 0.45rem 2.25rem 0.45rem 1rem;
     border-radius: 999px;
     font-size: 0.9rem;
     width: 240px;
     outline: none;
     box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.06);
     transition: border-color 0.2s, box-shadow 0.2s, width 0.2s ease;
+}
+
+#searchInput.has-query {
+    padding-right: 3.7rem;
+}
+
+#searchInput::-webkit-search-cancel-button,
+.mobile-search-input::-webkit-search-cancel-button {
+    -webkit-appearance: none;
+    appearance: none;
 }
 
 #searchInput:focus {
@@ -136,7 +146,7 @@
 
 .search-clear-btn {
     position: absolute;
-    right: 8px;
+    right: 34px;
     border: none;
     background: transparent;
     color: var(--text-muted);
@@ -153,6 +163,27 @@
 .search-clear-btn:hover {
     background: var(--bg-surface);
     color: var(--text-main);
+}
+
+.search-submit-btn {
+    position: absolute;
+    right: 6px;
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    width: 26px;
+    height: 26px;
+    border-radius: 50%;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: background 0.15s ease, color 0.15s ease;
+}
+
+.search-submit-btn:hover {
+    background: var(--bg-surface);
+    color: var(--accent);
 }
 
 .mobile-icon-btn {
@@ -212,6 +243,23 @@
     justify-content: center;
     cursor: pointer;
     flex-shrink: 0;
+}
+
+.mobile-search-submit {
+    border: none;
+    background: var(--accent);
+    color: #ffffff;
+    font-size: 0.84rem;
+    font-weight: 600;
+    padding: 0.42rem 0.75rem;
+    border-radius: 999px;
+    cursor: pointer;
+    flex-shrink: 0;
+}
+
+.mobile-search-submit:disabled {
+    opacity: 0.45;
+    cursor: default;
 }
 
 .mobile-search-close {

@@ -5,8 +5,10 @@ import assert from "node:assert/strict";
 import {
   AnnexBSplitter,
   PcmCoalescer,
+  WC_YT_FORCE_REFRESH_PAUSE_MS,
   buildAtempoChain,
   buildWebCodecsFfmpegArgs,
+  clampSeekTime,
   ffmpegFpsArg,
   frameTimestampUs,
   h264LevelFor,
@@ -16,9 +18,21 @@ import {
   parseFrameRate,
   pickSourceFps,
   resolveOutputFps,
+  resolveResumeSeek,
   scaledBitrateKbps,
+  shouldForceRefreshYouTubeOnResume,
   webCodecsVideoParams
 } from "../server/webcodecs-stream.js";
+import {
+  MAX_AUTO_RECOVERIES,
+  RESUME_PING_TIMEOUT_MS,
+  RESUME_STALL_TIMEOUT_MS,
+  autoRecoveryDelayMs,
+  checkResumeWatchdog,
+  clampResumeTime,
+  classifyDisconnect,
+  shouldRebuildOnResume
+} from "../src/components/webcodecs/pauseRecovery.js";
 import {
   AUTO_FPS_TUNING,
   autoFpsLadder,
@@ -466,14 +480,14 @@ test("stepAutoFps: steps up after sustained headroom, backs off when a step up f
 });
 
 test("fps setting parsing and labels", () => {
-  assert.equal(parseFpsSetting(null), 24);
+  assert.equal(parseFpsSetting(null), 30);
   assert.equal(parseFpsSetting(null), DEFAULT_FPS_SETTING);
-  assert.equal(parseFpsSetting(""), 24);
+  assert.equal(parseFpsSetting(""), 30);
   assert.equal(parseFpsSetting("auto"), "auto");
   assert.equal(parseFpsSetting("24"), 24);
   assert.equal(parseFpsSetting("source"), "source");
   assert.equal(parseFpsSetting("30"), 30);
-  assert.equal(parseFpsSetting("45"), 24);
+  assert.equal(parseFpsSetting("45"), 30);
   assert.equal(formatFps(30), "30");
   assert.equal(formatFps(30000 / 1001), "29.97");
   assert.equal(formatFps(0), "");
@@ -532,4 +546,115 @@ test("background handoff: only needed on touch-first mobile", () => {
   assert.equal(backgroundHandoffNeeded({ coarsePointer: true, maxTouchPoints: 10, ua: tesla }), false);
   assert.equal(backgroundHandoffNeeded({ coarsePointer: true, maxTouchPoints: 5, ua: "Foo Mobile Browser" }), true);
   assert.equal(backgroundHandoffNeeded(), false);
+});
+
+test("server pause-resume helpers: clampSeekTime, resolveResumeSeek, YouTube refresh threshold", () => {
+  assert.equal(clampSeekTime(42.5, 100), 42.5);
+  assert.equal(clampSeekTime(150, 100), 99.9);
+  assert.equal(clampSeekTime(-5, 100), 0);
+  assert.equal(clampSeekTime(NaN, 100), 0);
+  assert.equal(clampSeekTime(250, 0), 250);
+
+  // Explicit client currentTime wins (including explicit 0).
+  assert.equal(
+    resolveResumeSeek({ requestedTime: 84.2, currentSeek: 10, playedSec: 20, speed: 1.5, duration: 200 }),
+    84.2
+  );
+  assert.equal(
+    resolveResumeSeek({ requestedTime: 0, currentSeek: 50, playedSec: 10, speed: 1, duration: 200 }),
+    0
+  );
+  // Missing client currentTime falls back to currentSeek + playedSec * speed.
+  assert.equal(
+    resolveResumeSeek({ currentSeek: 10, playedSec: 20, speed: 1.5, duration: 200 }),
+    40
+  );
+  assert.equal(
+    resolveResumeSeek({ currentSeek: 190, playedSec: 30, speed: 1, duration: 200 }),
+    199.9
+  );
+
+  assert.equal(shouldForceRefreshYouTubeOnResume(10_000), false);
+  assert.equal(shouldForceRefreshYouTubeOnResume(WC_YT_FORCE_REFRESH_PAUSE_MS), true);
+  assert.equal(shouldForceRefreshYouTubeOnResume(WC_YT_FORCE_REFRESH_PAUSE_MS + 1), true);
+});
+
+test("client pauseRecovery: shouldRebuildOnResume and clampResumeTime", () => {
+  assert.equal(clampResumeTime(12.3, 60), 12.3);
+  assert.equal(clampResumeTime(99, 60), 59.9);
+  assert.equal(clampResumeTime(-2, 60), 0);
+  assert.equal(clampResumeTime("bad", 60), 0);
+
+  assert.equal(shouldRebuildOnResume({ connected: true, decoderState: "configured", audioState: "running" }), false);
+  assert.equal(shouldRebuildOnResume({ connected: true, decoderState: "configured", audioState: "suspended" }), false);
+  assert.equal(shouldRebuildOnResume({ connected: false, decoderState: "configured", audioState: "running" }), true);
+  assert.equal(shouldRebuildOnResume({ connected: true, fatalError: "boom", decoderState: "configured" }), true);
+  assert.equal(shouldRebuildOnResume({ connected: true, decoderState: "closed", audioState: "running" }), true);
+  assert.equal(shouldRebuildOnResume({ connected: true, decoderState: "none", audioState: "running" }), true);
+  assert.equal(shouldRebuildOnResume({ connected: true, decoderState: "configured", audioState: "closed", hasAudio: true }), true);
+  assert.equal(shouldRebuildOnResume({ connected: true, decoderState: "configured", audioState: "closed", hasAudio: false }), false);
+});
+
+test("client pauseRecovery: classifyDisconnect and autoRecoveryDelayMs", () => {
+  assert.equal(classifyDisconnect({ isEnded: true }), "ignore");
+  assert.equal(classifyDisconnect({ isHandedOff: true }), "ignore");
+  assert.equal(classifyDisconnect({ serverEnded: true }), "ignore");
+  assert.equal(classifyDisconnect({ isPaused: true, fatalError: "Video file not found" }), "error");
+  // Long pause disconnect stays calmly paused and reconnects when user hits Play/Seek.
+  assert.equal(classifyDisconnect({ isPaused: true, isHidden: false }), "defer_until_play");
+  assert.equal(classifyDisconnect({ isPaused: true, isHidden: true }), "defer_until_play");
+  // Hidden while playing defers until visible again.
+  assert.equal(classifyDisconnect({ isPaused: false, isHidden: true }), "defer_until_visible");
+  // Recently resumed within window triggers immediate rebuild once.
+  assert.equal(
+    classifyDisconnect({ isPaused: false, resumedAtMs: 1000, nowMs: 4000, autoRebuildWindowMs: 10000 }),
+    "rebuild_now"
+  );
+  // Active mid-playback disconnect retries within budget, then surfaces error.
+  assert.equal(classifyDisconnect({ isPaused: false, autoRecoveryCount: 0 }), "auto_recover");
+  assert.equal(classifyDisconnect({ isPaused: false, autoRecoveryCount: MAX_AUTO_RECOVERIES - 1 }), "auto_recover");
+  assert.equal(classifyDisconnect({ isPaused: false, autoRecoveryCount: MAX_AUTO_RECOVERIES }), "error");
+
+  assert.equal(autoRecoveryDelayMs(0), 500);
+  assert.equal(autoRecoveryDelayMs(1), 1500);
+  assert.equal(autoRecoveryDelayMs(5), 1500);
+});
+
+test("client pauseRecovery: checkResumeWatchdog detects half-open sockets and decode stalls", () => {
+  // No watchdog armed.
+  assert.equal(checkResumeWatchdog({ nowMs: 5000, resumeStartedAtMs: 0 }), null);
+  // Frame progress already arrived after resume.
+  assert.equal(
+    checkResumeWatchdog({ nowMs: 20000, resumeStartedAtMs: 1000, pingSentAtMs: 1000, lastProgressAtMs: 1500 }),
+    null
+  );
+  // Unanswered ping within timeout is still waiting.
+  assert.equal(
+    checkResumeWatchdog({ nowMs: 1000 + RESUME_PING_TIMEOUT_MS - 1, resumeStartedAtMs: 1000, pingSentAtMs: 1000 }),
+    null
+  );
+  // Unanswered ping past timeout detects half-open zombie socket.
+  assert.equal(
+    checkResumeWatchdog({ nowMs: 1000 + RESUME_PING_TIMEOUT_MS, resumeStartedAtMs: 1000, pingSentAtMs: 1000 }),
+    "ping_timeout"
+  );
+  // Pong arrived, but still no frames past stall timeout detects wedged ffmpeg/decoder.
+  assert.equal(
+    checkResumeWatchdog({
+      nowMs: 1000 + RESUME_STALL_TIMEOUT_MS - 1,
+      resumeStartedAtMs: 1000,
+      pingSentAtMs: 1000,
+      pongReceivedAtMs: 1050
+    }),
+    null
+  );
+  assert.equal(
+    checkResumeWatchdog({
+      nowMs: 1000 + RESUME_STALL_TIMEOUT_MS,
+      resumeStartedAtMs: 1000,
+      pingSentAtMs: 1000,
+      pongReceivedAtMs: 1050
+    }),
+    "stall_timeout"
+  );
 });

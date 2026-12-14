@@ -428,6 +428,8 @@ export default function App() {
     setVisitors((prev) => (prev ? prev.map((p) => (p.id === v.id ? v : p)) : prev));
   }, []);
   const [searchQuery, setSearchQuery] = useState("");
+  const [youtubeSearchRequest, setYoutubeSearchRequest] = useState(null);
+  const youtubeSearchSeqRef = useRef(0);
   const [selectedCourse, setSelectedCourse] = useState("ALL");
   const [selectedSection, setSelectedSection] = useState("ALL");
   const [isTheaterMode, setIsTheaterMode] = useState(false);
@@ -471,7 +473,6 @@ export default function App() {
   }, []);
 
   const filteredVideos = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
     return VIDEO_LIBRARY.filter((v) => {
       if (selectedCourse !== "ALL" && v.course !== selectedCourse) {
         return false;
@@ -488,15 +489,9 @@ export default function App() {
           return false;
         }
       }
-      if (!q) return true;
-      return (
-        v.title.toLowerCase().includes(q) ||
-        v.description.toLowerCase().includes(q) ||
-        (v.course && v.course.toLowerCase().includes(q)) ||
-        (v.section && v.section.toLowerCase().includes(q))
-      );
+      return true;
     });
-  }, [searchQuery, selectedCourse, selectedSection, filterWatchStatus, watchProgress]);
+  }, [selectedCourse, selectedSection, filterWatchStatus, watchProgress]);
 
   const historyItems = useMemo(() => {
     const items = [];
@@ -703,6 +698,27 @@ export default function App() {
     },
     [isSidePlayer]
   );
+
+  const handleNavbarSearchSubmit = useCallback(
+    (rawQuery) => {
+      const clean = String(rawQuery || "").trim();
+      if (!clean) return;
+      setSearchQuery(clean);
+      youtubeSearchSeqRef.current += 1;
+      setYoutubeSearchRequest({
+        query: clean,
+        id: youtubeSearchSeqRef.current
+      });
+      if (currentPage !== "youtube") {
+        handleNavigate("youtube");
+      }
+    },
+    [currentPage, handleNavigate]
+  );
+
+  const handleConsumeExternalSearch = useCallback(() => {
+    setYoutubeSearchRequest(null);
+  }, []);
 
   const handleSelectYouTubeVideo = useCallback(
     (video, playlistContext = null) => {
@@ -1216,6 +1232,7 @@ export default function App() {
       <Navbar
         searchQuery={searchQuery}
         onSearchChange={setSearchQuery}
+        onSearchSubmit={handleNavbarSearchSubmit}
         isTheaterMode={isTheaterMode}
         onToggleTheater={toggleTheaterMode}
         isSidePlayer={isSidePlayer}
@@ -1373,6 +1390,8 @@ export default function App() {
             auth={auth}
             initialTab={youtubeInitialTab}
             onConsumeInitialTab={() => setYoutubeInitialTab(null)}
+            externalSearchRequest={youtubeSearchRequest}
+            onConsumeExternalSearch={handleConsumeExternalSearch}
             youtubeHistory={youtubeHistory}
             youtubeHistorySync={youtubeHistorySync}
             onSyncYouTubeHistory={handleSyncYouTubeHistory}

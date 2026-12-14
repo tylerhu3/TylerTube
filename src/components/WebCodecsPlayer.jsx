@@ -38,6 +38,17 @@ import {
   restartAutoFpsWarmup,
   stepAutoFps
 } from "./webcodecs/autoFps";
+import {
+  HEALTHY_PLAYBACK_RESET_MS,
+  MAX_AUTO_RECOVERIES,
+  RESUME_PING_TIMEOUT_MS,
+  RESUME_STALL_TIMEOUT_MS,
+  YOUTUBE_RESUME_STALL_TIMEOUT_MS,
+  autoRecoveryDelayMs,
+  checkResumeWatchdog,
+  clampResumeTime,
+  classifyDisconnect
+} from "./webcodecs/pauseRecovery";
 
 const MAX_VOLUME = 3;
 // A socket that closes this soon after the page became visible again (iOS may deliver the close
@@ -60,7 +71,7 @@ function detectBackgroundHandoffNeeded() {
     ua: navigator.userAgent || ""
   });
 }
-// Frame-rate setting ("auto" | "source" | "60" | "30" | "24"; default 24, see
+// Frame-rate setting ("auto" | "source" | "60" | "30" | "24"; default 30, see
 // DEFAULT_FPS_SETTING / parseFpsSetting in playerUtils). Kept here rather than in App.jsx
 // because it only matters to this player (VideoPlayer doesn't need to pass it through).
 const FPS_SETTING_KEY = "tylertube_webcodecs_fps";
@@ -152,6 +163,11 @@ const WebCodecsPlayer = forwardRef(function WebCodecsPlayer(
   const diedWhileHiddenRef = useRef(false);
   const resumeOverrideRef = useRef(null); // { file, time, paused }: start of a rebuilt engine
   const playbackEndedRef = useRef(null); // the current engine's onPlaybackEnded handler
+  const autoRecoveryCountRef = useRef(0);
+  const autoRecoveryTimerRef = useRef(null);
+  const healthyPlaybackSinceRef = useRef(0);
+  const resumeWatchdogRef = useRef(null);
+  const prevTargetFileRef = useRef("");
 
   const [isPaused, setIsPaused] = useState(false);
   const [isEnded, setIsEnded] = useState(false);
@@ -257,49 +273,131 @@ const WebCodecsPlayer = forwardRef(function WebCodecsPlayer(
     }
   }, []);
 
+  // Exact current media time (sub-second), preferring the live/frozen engine clock over the
+  // last rendered frame callback except while awaiting a reset or during background <audio> handoff.
+  const getExactMediaTime = useCallback(() => {
+    if (handedOffRef.current) return currentMediaTimeRef.current;
+    const eng = engineRef.current;
+    if (eng && !eng.awaitingReset && (eng.hadFirstStart || eng.getStreamTime() > 0)) {
+      return mediaTimeFromStream(
+        seekBaseTimeRef.current,
+        eng.getStreamTime(),
+        playbackSpeedRef.current,
+        mediaDurationRef.current
+      );
+    }
+    return currentMediaTimeRef.current;
+  }, []);
+
+  const clearAutoRecoveryTimer = useCallback(() => {
+    if (autoRecoveryTimerRef.current) {
+      clearTimeout(autoRecoveryTimerRef.current);
+      autoRecoveryTimerRef.current = null;
+    }
+  }, []);
+
+  const clearResumeWatchdog = useCallback(() => {
+    resumeWatchdogRef.current = null;
+  }, []);
+
+  const armResumeWatchdog = useCallback((targetTime, { sendPing = true } = {}) => {
+    const eng = engineRef.current;
+    if (!eng) return;
+    const now = Date.now();
+    const ping = sendPing ? eng.sendPing() : { sent: false, at: 0 };
+    resumeWatchdogRef.current = {
+      startedAt: now,
+      pingSentAt: ping.sent ? ping.at : 0,
+      pongReceivedAt: 0,
+      lastProgressAt: 0,
+      targetTime: clampResumeTime(targetTime, mediaDurationRef.current)
+    };
+  }, []);
+
+  // Rebuild the engine at a specific timestamp (dead socket, expired stream, or stalled resume).
+  const rebuildEngineAt = useCallback(
+    (targetTime, { paused = isPausedRef.current, status = "Reconnecting..." } = {}) => {
+      clearAutoRecoveryTimer();
+      clearResumeWatchdog();
+      const time = clampResumeTime(targetTime, mediaDurationRef.current);
+      seekBaseTimeRef.current = time;
+      currentMediaTimeRef.current = time;
+      setDisplayTime(time);
+      isPausedRef.current = Boolean(paused);
+      setIsPaused(Boolean(paused));
+      setErrorText("");
+      if (status) setStatusText(status);
+      resumeOverrideRef.current = {
+        file: targetFileRef.current,
+        time,
+        paused: Boolean(paused)
+      };
+      setReconnectKey((k) => k + 1);
+    },
+    [clearAutoRecoveryTimer, clearResumeWatchdog]
+  );
+
+  // Save the exact current position (pause / player switch / unmount), not just whole seconds.
+  const reportExactPosition = useCallback(() => {
+    const t = getExactMediaTime();
+    currentMediaTimeRef.current = t;
+    if (!videoIdRef.current || !onTimeUpdateRef.current || !(t > 0)) return;
+    onTimeUpdateRef.current(videoIdRef.current, t, mediaDurationRef.current, { force: true });
+  }, [getExactMediaTime]);
+
   const seekTo = useCallback(
     (targetSec) => {
-      if (!engineRef.current) return;
+      const eng = engineRef.current;
+      if (!eng) return;
       const dur = mediaDurationRef.current > 0 ? mediaDurationRef.current : 0;
-      let clamped = Number(targetSec) || 0;
-      clamped = dur > 0 ? Math.max(0, Math.min(dur - 0.1, clamped)) : Math.max(0, clamped);
+      const clamped = clampResumeTime(targetSec, dur);
+      clearAutoRecoveryTimer();
+      clearResumeWatchdog();
+      autoRecoveryCountRef.current = 0;
       isEndedRef.current = false;
       setIsEnded(false);
+      setErrorText("");
       setIsBuffering(!isPausedRef.current);
       seekBaseTimeRef.current = clamped;
       currentMediaTimeRef.current = clamped;
       lastReportedSecondRef.current = -1;
       setDisplayTime(clamped);
       showControlsTemporarily();
-      sendRestart({ type: "seek", time: clamped });
 
       if (videoIdRef.current && onTimeUpdateRef.current) {
         onTimeUpdateRef.current(videoIdRef.current, clamped, dur, { force: true });
       }
+
+      if (!eng.canResumeInPlace() || !sendRestart({ type: "seek", time: clamped })) {
+        rebuildEngineAt(clamped, { paused: isPausedRef.current, status: "Reconnecting..." });
+        return;
+      }
+      if (!isPausedRef.current) {
+        armResumeWatchdog(clamped, { sendPing: true });
+      }
     },
-    [sendRestart, showControlsTemporarily]
+    [
+      armResumeWatchdog,
+      clearAutoRecoveryTimer,
+      clearResumeWatchdog,
+      rebuildEngineAt,
+      sendRestart,
+      showControlsTemporarily
+    ]
   );
 
   const skipBy = useCallback(
     (deltaSec) => {
       if (!engineRef.current) return;
       const dur = mediaDurationRef.current;
-      let target = currentMediaTimeRef.current + deltaSec;
-      target = dur > 0 ? Math.max(0, Math.min(dur - 0.1, target)) : Math.max(0, target);
+      const target = clampResumeTime(getExactMediaTime() + deltaSec, dur);
       const label =
         (deltaSec < 0 ? "« " : "") + Math.abs(deltaSec) + "s" + (deltaSec > 0 ? " »" : "");
       triggerSkipIndicator(deltaSec, label);
       seekTo(target);
     },
-    [seekTo, triggerSkipIndicator]
+    [getExactMediaTime, seekTo, triggerSkipIndicator]
   );
-
-  // Save the exact current position (pause / player switch / unmount), not just whole seconds.
-  const reportExactPosition = useCallback(() => {
-    const t = currentMediaTimeRef.current;
-    if (!videoIdRef.current || !onTimeUpdateRef.current || !(t > 0)) return;
-    onTimeUpdateRef.current(videoIdRef.current, t, mediaDurationRef.current, { force: true });
-  }, []);
 
   const togglePlayPause = useCallback(
     (withBezel = true) => {
@@ -308,26 +406,94 @@ const WebCodecsPlayer = forwardRef(function WebCodecsPlayer(
       tryUnlockAudio();
 
       if (isEndedRef.current) {
+        autoRecoveryCountRef.current = 0;
+        clearAutoRecoveryTimer();
+        clearResumeWatchdog();
         isEndedRef.current = false;
         isPausedRef.current = false;
         setIsEnded(false);
         setIsPaused(false);
-        eng.setPaused(false);
-        seekTo(0);
+        setErrorText("");
+        if (!eng.canResumeInPlace()) {
+          rebuildEngineAt(0, { paused: false, status: "Reconnecting..." });
+        } else {
+          eng.setPaused(false, 0);
+          seekTo(0);
+        }
+        if (withBezel) triggerBezel("play");
+        showControlsTemporarily();
+        return;
+      }
+
+      const exactTime = getExactMediaTime();
+      currentMediaTimeRef.current = exactTime;
+
+      // If the stream is already dead/errored while unpaused, pressing Play/Space retries it
+      // immediately instead of toggling into a paused state on a dead socket.
+      if (!isPausedRef.current && !eng.canResumeInPlace()) {
+        autoRecoveryCountRef.current = 0;
+        clearAutoRecoveryTimer();
+        rebuildEngineAt(exactTime, { paused: false, status: "Reconnecting..." });
         if (withBezel) triggerBezel("play");
         showControlsTemporarily();
         return;
       }
 
       const nextPaused = !isPausedRef.current;
-      isPausedRef.current = nextPaused;
-      eng.setPaused(nextPaused); // also sends pause/resume to the server
-      setIsPaused(nextPaused);
-      if (nextPaused) reportExactPosition();
-      if (withBezel) triggerBezel(nextPaused ? "pause" : "play");
+
+      if (nextPaused) {
+        clearAutoRecoveryTimer();
+        clearResumeWatchdog();
+        healthyPlaybackSinceRef.current = 0;
+        isPausedRef.current = true;
+        eng.setPaused(true, exactTime);
+        setIsPaused(true);
+        reportExactPosition();
+        if (withBezel) triggerBezel("pause");
+        showControlsTemporarily();
+        return;
+      }
+
+      // Resuming playback: recover transparently if the connection, decoder, or stream died
+      // during a long pause, and arm a watchdog to catch half-open zombie sockets.
+      autoRecoveryCountRef.current = 0;
+      clearAutoRecoveryTimer();
+      setErrorText("");
+      if (!eng.canResumeInPlace()) {
+        rebuildEngineAt(exactTime, { paused: false, status: "Reconnecting..." });
+        if (withBezel) triggerBezel("play");
+        showControlsTemporarily();
+        return;
+      }
+
+      isPausedRef.current = false;
+      setIsPaused(false);
+      const resumed = eng.setPaused(false, exactTime);
+      if (!resumed) {
+        rebuildEngineAt(exactTime, { paused: false, status: "Reconnecting..." });
+        if (withBezel) triggerBezel("play");
+        showControlsTemporarily();
+        return;
+      }
+      if (eng.awaitingReset) {
+        setStatusText("Resuming stream...");
+      }
+      armResumeWatchdog(exactTime, { sendPing: true });
+      if (withBezel) triggerBezel("play");
       showControlsTemporarily();
     },
-    [reportExactPosition, seekTo, showControlsTemporarily, triggerBezel, tryUnlockAudio]
+    [
+      armResumeWatchdog,
+      clearAutoRecoveryTimer,
+      clearResumeWatchdog,
+      getExactMediaTime,
+      rebuildEngineAt,
+      reportExactPosition,
+      seekTo,
+      showControlsTemporarily,
+      triggerBezel,
+      tryUnlockAudio
+    ]
   );
 
   restartFromEndRef.current = () => {
@@ -378,35 +544,48 @@ const WebCodecsPlayer = forwardRef(function WebCodecsPlayer(
 
   const handleSetSpeed = useCallback(
     (spd) => {
+      const t = getExactMediaTime();
       playbackSpeedRef.current = spd;
       setPlaybackSpeed(spd);
-      seekBaseTimeRef.current = currentMediaTimeRef.current;
-      sendRestart({ type: "speed", speed: spd, currentTime: currentMediaTimeRef.current });
+      seekBaseTimeRef.current = t;
+      currentMediaTimeRef.current = t;
+      if (!sendRestart({ type: "speed", speed: spd, currentTime: t })) {
+        rebuildEngineAt(t, { paused: isPausedRef.current, status: "Reconnecting..." });
+      }
     },
-    [sendRestart]
+    [getExactMediaTime, rebuildEngineAt, sendRestart]
   );
 
   const handleSetQuality = useCallback(
     (q) => {
+      const t = getExactMediaTime();
       userPickedQualityRef.current = true;
       currentQualityRef.current = q;
       setQuality(q);
-      seekBaseTimeRef.current = currentMediaTimeRef.current;
-      sendRestart({ type: "quality", quality: q, currentTime: currentMediaTimeRef.current });
+      seekBaseTimeRef.current = t;
+      currentMediaTimeRef.current = t;
+      if (!sendRestart({ type: "quality", quality: q, currentTime: t })) {
+        rebuildEngineAt(t, { paused: isPausedRef.current, status: "Reconnecting..." });
+      }
     },
-    [sendRestart]
+    [getExactMediaTime, rebuildEngineAt, sendRestart]
   );
 
   // Ask the server for another output frame rate (restarts encoding at the current position).
   const requestFps = useCallback(
     (fpsValue) => {
       if (requestedFpsRef.current === fpsValue) return;
-      const t = currentMediaTimeRef.current;
-      if (!sendRestart({ type: "fps", fps: fpsValue, currentTime: t })) return;
+      const t = getExactMediaTime();
+      if (!sendRestart({ type: "fps", fps: fpsValue, currentTime: t })) {
+        requestedFpsRef.current = fpsValue;
+        rebuildEngineAt(t, { paused: isPausedRef.current, status: "Reconnecting..." });
+        return;
+      }
       requestedFpsRef.current = fpsValue;
       seekBaseTimeRef.current = t;
+      currentMediaTimeRef.current = t;
     },
-    [sendRestart]
+    [getExactMediaTime, rebuildEngineAt, sendRestart]
   );
 
   const handleSetFps = useCallback(
@@ -605,7 +784,7 @@ const WebCodecsPlayer = forwardRef(function WebCodecsPlayer(
     });
     // Engine pause stops its scheduled audio; isPausedRef only, the UI keeps showing "playing".
     isPausedRef.current = true;
-    eng.setPaused(true);
+    eng.setPaused(true, currentMediaTimeRef.current);
     started.then((ok) => {
       if (handedOffRef.current !== handoff) return;
       if (ok) {
@@ -624,13 +803,8 @@ const WebCodecsPlayer = forwardRef(function WebCodecsPlayer(
 
   // Rebuild the engine at the current position (dead socket), keeping the paused state.
   const rebuildEngineHere = useCallback(() => {
-    resumeOverrideRef.current = {
-      file: targetFileRef.current,
-      time: currentMediaTimeRef.current,
-      paused: isPausedRef.current
-    };
-    setReconnectKey((k) => k + 1);
-  }, []);
+    rebuildEngineAt(getExactMediaTime(), { paused: isPausedRef.current });
+  }, [getExactMediaTime, rebuildEngineAt]);
 
   const returnFromBackground = useCallback(() => {
     pendingHandoffRef.current = null;
@@ -639,7 +813,8 @@ const WebCodecsPlayer = forwardRef(function WebCodecsPlayer(
   }, [endBackgroundHandoff, resumeEngineAfterHandoff]);
 
   // Page visible again: open the auto-rebuild window, and rebuild now if the socket died while
-  // hidden (and returnFromBackground didn't already rebuild).
+  // hidden (and returnFromBackground didn't already rebuild). If the user is paused with a visible
+  // frame, defer reconnecting until they press Play or Seek so we don't spawn idle streams.
   const markResumed = useCallback(() => {
     const now = Date.now();
     // visibilitychange and pageshow can both report one return: count it once.
@@ -653,6 +828,11 @@ const WebCodecsPlayer = forwardRef(function WebCodecsPlayer(
     autoRebuildUsedRef.current = false;
     if (diedWhileHiddenRef.current && engineRef.current && !isEndedRef.current) {
       diedWhileHiddenRef.current = false;
+      if (isPausedRef.current) {
+        setIsBuffering(false);
+        setStatusText("Paused · Ready to resume");
+        return;
+      }
       autoRebuildUsedRef.current = true;
       rebuildEngineHere();
     }
@@ -749,6 +929,14 @@ const WebCodecsPlayer = forwardRef(function WebCodecsPlayer(
 
     // Shorts decode and transcode much faster at 480p (crisp in a 9:16 portrait frame) unless user picked a quality.
     const streamQuality = isShortVideo && !userPickedQualityRef.current ? 480 : currentQualityRef.current;
+
+    if (prevTargetFileRef.current !== targetFile) {
+      prevTargetFileRef.current = targetFile;
+      autoRecoveryCountRef.current = 0;
+    }
+    clearAutoRecoveryTimer();
+    clearResumeWatchdog();
+    healthyPlaybackSinceRef.current = 0;
 
     isPausedRef.current = false;
     isEndedRef.current = false;
@@ -861,22 +1049,49 @@ const WebCodecsPlayer = forwardRef(function WebCodecsPlayer(
               if (isPausedRef.current) {
                 // Socket is open now, so the server pauses ffmpeg too (re-sent if a pause before
                 // open made setPaused a no-op).
-                if (engine.paused) engine.send({ type: "pause" });
-                else engine.setPaused(true);
+                if (engine.paused) engine.send({ type: "pause", currentTime: currentMediaTimeRef.current });
+                else engine.setPaused(true, currentMediaTimeRef.current);
               }
             }
           } else if (msg.type === "reset") {
             setErrorText("");
             applyStreamInfo(msg);
+          } else if (msg.type === "hibernated") {
+            setIsBuffering(false);
+            setStatusText("Paused · Ready to resume");
           } else if (msg.type === "ended") {
             // The engine may still hold buffered media; onPlaybackEnded fires when it runs out.
           } else if (msg.message) {
             setStatusText(msg.message);
           }
         },
+        onPong: (_id, at) => {
+          if (cancelled) return;
+          if (resumeWatchdogRef.current) {
+            resumeWatchdogRef.current.pongReceivedAt = at;
+          }
+        },
+        onPreviewFrame: () => {
+          if (cancelled) return;
+          setHasFirstFrame((prev) => (prev ? prev : true));
+        },
         onFrame: (streamSec) => {
           if (cancelled) return;
           setHasFirstFrame((prev) => (prev ? prev : true));
+          if (resumeWatchdogRef.current) {
+            resumeWatchdogRef.current = null;
+          }
+          if (!isPausedRef.current) {
+            const now = Date.now();
+            if (!healthyPlaybackSinceRef.current) {
+              healthyPlaybackSinceRef.current = now;
+            } else if (
+              autoRecoveryCountRef.current > 0 &&
+              now - healthyPlaybackSinceRef.current >= HEALTHY_PLAYBACK_RESET_MS
+            ) {
+              autoRecoveryCountRef.current = 0;
+            }
+          }
           const dur = mediaDurationRef.current;
           const t = mediaTimeFromStream(
             seekBaseTimeRef.current,
@@ -914,24 +1129,63 @@ const WebCodecsPlayer = forwardRef(function WebCodecsPlayer(
             setStatusText(`Error: ${text}`);
           }
         },
-        // Socket closed under us. A handoff in progress is recovered by returnFromBackground
-        // (isConnected() false). One auto-rebuild per resume, so a dead server can't loop.
+        // Socket closed under us. When paused with a frame on screen, stay calmly paused and
+        // reconnect transparently on Play/Seek. When playing, recover automatically within a
+        // bounded retry budget before surfacing the error overlay.
         onDisconnected: () => {
-          if (cancelled || isEndedRef.current || handedOffRef.current) return;
-          if (document.visibilityState === "hidden") {
+          if (cancelled) return;
+          clearResumeWatchdog();
+          const exactTime = getExactMediaTime();
+          currentMediaTimeRef.current = exactTime;
+          const action = classifyDisconnect({
+            isPaused: isPausedRef.current,
+            isEnded: isEndedRef.current,
+            isHandedOff: Boolean(handedOffRef.current),
+            serverEnded: engine.serverEnded,
+            fatalError: engine.fatalError,
+            isHidden: document.visibilityState === "hidden",
+            resumedAtMs: resumedAtRef.current,
+            nowMs: Date.now(),
+            autoRebuildWindowMs: AUTO_REBUILD_WINDOW_MS,
+            autoRebuildUsed: autoRebuildUsedRef.current,
+            autoRecoveryCount: autoRecoveryCountRef.current,
+            maxAutoRecoveries: MAX_AUTO_RECOVERIES
+          });
+          if (action === "ignore") return;
+          if (action === "defer_until_play") {
+            setIsBuffering(false);
+            setStatusText("Paused · Ready to resume");
+            return;
+          }
+          if (action === "defer_until_visible") {
             diedWhileHiddenRef.current = true; // markResumed rebuilds on return
             return;
           }
-          const sinceResume = Date.now() - resumedAtRef.current;
-          if (resumedAtRef.current > 0 && sinceResume <= AUTO_REBUILD_WINDOW_MS && !autoRebuildUsedRef.current) {
+          if (action === "rebuild_now") {
             autoRebuildUsedRef.current = true;
-            rebuildEngineHere();
+            rebuildEngineAt(exactTime, { paused: isPausedRef.current, status: "Reconnecting..." });
             return;
           }
-          if (!engine.serverEnded) {
-            setIsBuffering(false);
-            setErrorText((prev) => prev || "Stream disconnected");
+          if (action === "auto_recover") {
+            const attempt = autoRecoveryCountRef.current;
+            autoRecoveryCountRef.current = attempt + 1;
+            const delay = autoRecoveryDelayMs(attempt);
+            setIsBuffering(true);
+            setStatusText("Reconnecting...");
+            clearAutoRecoveryTimer();
+            autoRecoveryTimerRef.current = setTimeout(() => {
+              autoRecoveryTimerRef.current = null;
+              if (!cancelled && !isPausedRef.current && !isEndedRef.current) {
+                rebuildEngineAt(currentMediaTimeRef.current, {
+                  paused: false,
+                  status: "Reconnecting..."
+                });
+              }
+            }, delay);
+            return;
           }
+          setIsBuffering(false);
+          setErrorText((prev) => prev || "Stream disconnected");
         }
       }
     });
@@ -945,6 +1199,31 @@ const WebCodecsPlayer = forwardRef(function WebCodecsPlayer(
 
     const statsTimer = setInterval(() => {
       if (cancelled) return;
+      const wd = resumeWatchdogRef.current;
+      if (wd && !isPausedRef.current && !isEndedRef.current) {
+        const stallReason = checkResumeWatchdog({
+          nowMs: Date.now(),
+          resumeStartedAtMs: wd.startedAt,
+          pingSentAtMs: wd.pingSentAt,
+          pongReceivedAtMs: wd.pongReceivedAt,
+          lastProgressAtMs: wd.lastProgressAt,
+          pingTimeoutMs: RESUME_PING_TIMEOUT_MS,
+          stallTimeoutMs: targetFile.startsWith("yt:")
+            ? YOUTUBE_RESUME_STALL_TIMEOUT_MS
+            : RESUME_STALL_TIMEOUT_MS
+        });
+        if (stallReason) {
+          resumeWatchdogRef.current = null;
+          if (autoRecoveryCountRef.current < MAX_AUTO_RECOVERIES) {
+            autoRecoveryCountRef.current += 1;
+            rebuildEngineAt(wd.targetTime, { paused: false, status: "Reconnecting..." });
+            return;
+          }
+          setIsBuffering(false);
+          setErrorText("Stream stalled — click Retry to resume");
+          return;
+        }
+      }
       // Auto frame rate: one health sample per second; step the ladder on sustained trouble/headroom.
       const health = engine.takeHealthSample();
       const ladder = autoFpsLadderRef.current;
@@ -996,7 +1275,7 @@ const WebCodecsPlayer = forwardRef(function WebCodecsPlayer(
         `Decoder: ${s.decoderState} ${s.codec} (decode queue ${s.decodeQueueSize})`,
         `Frame Queue: ${s.framesQueued} decoded / ${s.encodedQueued} encoded`,
         `Dropped Frames: ${s.droppedFrames} of ${s.decodedFrames} (catch-ups ${s.catchUps}, pre-key ${s.skippedBeforeKey}, errors ${s.decodeErrors})`,
-        `Clock: ${s.clockMode}${s.audioGap ? " (audio gap)" : ""}`,
+        `Clock: ${s.clockMode}${s.audioGap ? " (audio gap)" : ""}${s.audioClockStalled ? " (audio stalled)" : ""}${s.serverHibernated ? " (hibernated)" : ""}`,
         `Audio: ${s.audioState}, queue ${s.audioQueuedMs} ms, ${s.audioSources} sources, out latency ${s.outputLatencyMs} ms`,
         `A/V Offset: ${offTxt} (frame vs heard audio; sync ${Math.round(syncOffsetRef.current * 1000)} ms)`,
         `Buffer Health: ${s.bufferedAheadSec.toFixed(1)}s (Rebuffer target: ${bufferTargetRef.current}s, underruns ${s.underruns})`,
@@ -1010,6 +1289,8 @@ const WebCodecsPlayer = forwardRef(function WebCodecsPlayer(
     return () => {
       cancelled = true;
       clearInterval(statsTimer);
+      clearAutoRecoveryTimer();
+      clearResumeWatchdog();
       // File change / player hidden / unmount (incl. switch to Standard) while handed off: stop
       // the <audio>; its position lands in currentMediaTimeRef and is saved just below.
       endBackgroundHandoff();
@@ -1382,7 +1663,8 @@ const WebCodecsPlayer = forwardRef(function WebCodecsPlayer(
             className="yt-pill-btn"
             onClick={(e) => {
               e.stopPropagation();
-              rebuildEngineHere();
+              autoRecoveryCountRef.current = 0;
+              rebuildEngineAt(getExactMediaTime(), { paused: false, status: "Reconnecting..." });
             }}
           >
             Retry
