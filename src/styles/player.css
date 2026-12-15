@@ -461,6 +461,15 @@
     padding: 0.1rem 0.35rem;
 }
 
+.shorts-rail-label {
+    font-size: 0.68rem;
+    font-weight: 700;
+    color: var(--text-muted);
+    line-height: 1;
+    margin-top: -0.25rem;
+    text-align: center;
+}
+
 .shorts-rail-divider {
     width: 24px;
     height: 1px;

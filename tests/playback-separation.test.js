@@ -4,7 +4,8 @@ import {
   isYouTubeVideo,
   resolvePlayerState,
   canNavigateInCurrentDomain,
-  getAdjacentDomainVideo
+  getAdjacentDomainVideo,
+  resolveShortEndedAction
 } from "../src/lib/playbackSeparation.js";
 
 const LIB_VIDEO_1 = {
@@ -265,5 +266,39 @@ test("resolvePlayerState keeps YouTube and My Library pages strictly separated",
       activeYouTubeVideo: YT_VIDEO_1
     }),
     { source: "library", video: LIB_VIDEO_1, isHidden: false }
+  );
+});
+
+test("resolveShortEndedAction handles Shorts auto-scroll vs loop and non-Shorts", () => {
+  // Non-Shorts always delegate to normal onEnded
+  assert.equal(
+    resolveShortEndedAction({ isShort: false, autoScroll: false, canNavigate: true }),
+    "ended"
+  );
+  assert.equal(
+    resolveShortEndedAction({ isShort: false, autoScroll: true, canNavigate: true }),
+    "ended"
+  );
+
+  // Shorts with auto-scroll OFF loop the current Short
+  assert.equal(
+    resolveShortEndedAction({ isShort: true, autoScroll: false, canNavigate: true }),
+    "loop"
+  );
+  assert.equal(
+    resolveShortEndedAction({ isShort: true, autoScroll: false, canNavigate: false }),
+    "loop"
+  );
+
+  // Shorts with auto-scroll ON advance to the next Short when a queue is navigable
+  assert.equal(
+    resolveShortEndedAction({ isShort: true, autoScroll: true, canNavigate: true }),
+    "next"
+  );
+
+  // Shorts with auto-scroll ON and no navigable queue end cleanly instead of looping
+  assert.equal(
+    resolveShortEndedAction({ isShort: true, autoScroll: true, canNavigate: false }),
+    "ended"
   );
 });

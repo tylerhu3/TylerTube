@@ -166,7 +166,9 @@ const ShortsPage = memo(function ShortsPage({
   auth = null,
   youtubeHistory = [],
   englishOnly = true,
-  onToggleEnglishOnly
+  onToggleEnglishOnly,
+  autoScroll = false,
+  onToggleAutoScroll
 }) {
   const initialRandomTopicRef = useRef(null);
   if (initialRandomTopicRef.current === null) {
@@ -558,6 +560,18 @@ const ShortsPage = memo(function ShortsPage({
         </button>
 
         <div className="youtube-tabs-controls">
+          <label
+            className={`youtube-english-toggle ${autoScroll ? "is-checked" : ""}`}
+            title="Automatically scroll to the next Short when the current Short ends"
+          >
+            <input
+              type="checkbox"
+              checked={autoScroll}
+              onChange={(e) => onToggleAutoScroll?.(e.target.checked)}
+            />
+            <span>Auto-scroll</span>
+          </label>
+
           <label
             className={`youtube-english-toggle ${englishOnly ? "is-checked" : ""}`}
             title="Only show English Shorts recommendations"

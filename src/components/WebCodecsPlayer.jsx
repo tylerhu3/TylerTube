@@ -100,7 +100,11 @@ const WebCodecsPlayer = forwardRef(function WebCodecsPlayer(
     onPrev,
     onNext,
     canNavigate = true,
-    suppressClickRef
+    suppressClickRef,
+    keepScreenAwake = true,
+    onToggleKeepScreenAwake = null,
+    shortsAutoScroll = false,
+    onToggleShortsAutoScroll = null
   },
   ref
 ) {
@@ -659,10 +663,30 @@ const WebCodecsPlayer = forwardRef(function WebCodecsPlayer(
     }
   }, [isPseudoFullscreen]);
 
-  useImperativeHandle(ref, () => ({ seekTo, skipBy, togglePlayPause }), [
+  const restart = useCallback(() => {
+    const eng = engineRef.current;
+    if (!eng) return;
+    autoRecoveryCountRef.current = 0;
+    clearAutoRecoveryTimer();
+    clearResumeWatchdog();
+    isEndedRef.current = false;
+    isPausedRef.current = false;
+    setIsEnded(false);
+    setIsPaused(false);
+    setErrorText("");
+    if (!eng.canResumeInPlace()) {
+      rebuildEngineAt(0, { paused: false, status: "Reconnecting..." });
+      return;
+    }
+    eng.setPaused(false, 0);
+    seekTo(0);
+  }, [clearAutoRecoveryTimer, clearResumeWatchdog, rebuildEngineAt, seekTo]);
+
+  useImperativeHandle(ref, () => ({ seekTo, skipBy, togglePlayPause, restart }), [
     seekTo,
     skipBy,
-    togglePlayPause
+    togglePlayPause,
+    restart
   ]);
 
   useEffect(() => {
@@ -1692,6 +1716,9 @@ const WebCodecsPlayer = forwardRef(function WebCodecsPlayer(
             bufferTarget={bufferTargetRef.current}
             syncLabelTxt={syncLabelTxt}
             loopEnabled={loopEnabled}
+            keepScreenAwake={keepScreenAwake}
+            isShort={Boolean(video?.isShort)}
+            shortsAutoScroll={shortsAutoScroll}
             statsOpen={statsOpen}
             onSetSpeed={handleSetSpeed}
             onSetQuality={handleSetQuality}
@@ -1700,6 +1727,8 @@ const WebCodecsPlayer = forwardRef(function WebCodecsPlayer(
             onAdjustSync={handleAdjustSync}
             onResetSync={handleResetSync}
             onToggleLoop={handleToggleLoop}
+            onToggleKeepScreenAwake={onToggleKeepScreenAwake}
+            onToggleShortsAutoScroll={onToggleShortsAutoScroll}
             onToggleStats={() => setStatsOpen((prev) => !prev)}
           />
 

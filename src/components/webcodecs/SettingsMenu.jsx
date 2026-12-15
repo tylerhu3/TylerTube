@@ -32,6 +32,9 @@ export default function SettingsMenu({
   bufferTarget,
   syncLabelTxt,
   loopEnabled,
+  keepScreenAwake = true,
+  isShort = false,
+  shortsAutoScroll = false,
   statsOpen,
   onSetSpeed,
   onSetQuality,
@@ -40,6 +43,8 @@ export default function SettingsMenu({
   onAdjustSync,
   onResetSync,
   onToggleLoop,
+  onToggleKeepScreenAwake = null,
+  onToggleShortsAutoScroll = null,
   onToggleStats
 }) {
   return (
@@ -173,6 +178,44 @@ export default function SettingsMenu({
         <span>Loop Video</span>
         <div className={`yt-switch ${loopEnabled ? "on" : ""}`} />
       </div>
+
+      {onToggleKeepScreenAwake && (
+        <div
+          className="yt-menu-toggle"
+          onClick={() => onToggleKeepScreenAwake()}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              onToggleKeepScreenAwake();
+            }
+          }}
+          role="switch"
+          aria-checked={keepScreenAwake}
+          tabIndex={0}
+        >
+          <span>Keep Screen Alive</span>
+          <div className={`yt-switch ${keepScreenAwake ? "on" : ""}`} />
+        </div>
+      )}
+
+      {isShort && onToggleShortsAutoScroll && (
+        <div
+          className="yt-menu-toggle"
+          onClick={() => onToggleShortsAutoScroll()}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              onToggleShortsAutoScroll();
+            }
+          }}
+          role="switch"
+          aria-checked={shortsAutoScroll}
+          tabIndex={0}
+        >
+          <span>Auto-Scroll Shorts</span>
+          <div className={`yt-switch ${shortsAutoScroll ? "on" : ""}`} />
+        </div>
+      )}
 
       <div
         className="yt-menu-toggle"

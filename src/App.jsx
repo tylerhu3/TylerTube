@@ -14,6 +14,7 @@ import { readJSON, readString, writeString, writeJSON } from "./lib/storage";
 import { createSyncStore } from "./lib/sync";
 import { fetchVisitors, recordVisit } from "./lib/visitors";
 import { fetchAuthStatus, logoutUser } from "./lib/auth";
+import { createWakeLockController, isWakeLockSupported } from "./lib/wakeLock";
 import {
   mergeYouTubeHistory,
   parseTakeoutWatchHistory
@@ -46,6 +47,8 @@ const VIEW_MODE_STORAGE_KEY = "tylertube_view_mode";
 const SYNC_META_STORAGE_KEY = "tylertube_sync_meta";
 const YOUTUBE_RECENT_VIDEOS_KEY = "tylertube_youtube_recent_videos";
 const YOUTUBE_ENGLISH_ONLY_KEY = "tylertube_youtube_english_only";
+const KEEP_SCREEN_AWAKE_KEY = "tylertube_keep_screen_awake";
+const SHORTS_AUTO_SCROLL_KEY = "tylertube_shorts_auto_scroll";
 // Upload page (server/upload.js): the upload key, per device and never synced.
 const UPLOAD_KEY_STORAGE_KEY = "tylertube_upload_key";
 // Visitor log (server/visitors.js): this browser's visitor id and optional display name.
@@ -206,6 +209,17 @@ export default function App() {
   const [youtubeEnglishOnly, setYoutubeEnglishOnly] = useState(
     () => readString(YOUTUBE_ENGLISH_ONLY_KEY, "true") !== "false"
   );
+  const [keepScreenAwake, setKeepScreenAwake] = useState(
+    () => readString(KEEP_SCREEN_AWAKE_KEY, "true") !== "false"
+  );
+  const [wakeLockStatus, setWakeLockStatus] = useState(() => ({
+    supported: isWakeLockSupported(),
+    active: false
+  }));
+  const wakeLockControllerRef = useRef(null);
+  const [shortsAutoScroll, setShortsAutoScroll] = useState(
+    () => readString(SHORTS_AUTO_SCROLL_KEY, "false") === "true"
+  );
 
   const handleToggleYoutubeEnglishOnly = useCallback((nextValue) => {
     setYoutubeEnglishOnly((prev) => {
@@ -214,6 +228,46 @@ export default function App() {
       return next;
     });
   }, []);
+
+  const handleToggleKeepScreenAwake = useCallback((nextValue) => {
+    setKeepScreenAwake((prev) => {
+      const next = typeof nextValue === "boolean" ? nextValue : !prev;
+      writeString(KEEP_SCREEN_AWAKE_KEY, next ? "true" : "false");
+      return next;
+    });
+  }, []);
+
+  const handleToggleShortsAutoScroll = useCallback((nextValue) => {
+    setShortsAutoScroll((prev) => {
+      const next = typeof nextValue === "boolean" ? nextValue : !prev;
+      writeString(SHORTS_AUTO_SCROLL_KEY, next ? "true" : "false");
+      return next;
+    });
+  }, []);
+
+  // Keep Screen Alive via Screen Wake Lock API (defaults to true; re-acquires on tab visibility).
+  useEffect(() => {
+    const controller = createWakeLockController({
+      onStateChange: ({ supported, active }) => {
+        setWakeLockStatus((prev) =>
+          prev.supported === supported && prev.active === active
+            ? prev
+            : { supported, active }
+        );
+      }
+    });
+    wakeLockControllerRef.current = controller;
+    return () => {
+      controller.destroy();
+      if (wakeLockControllerRef.current === controller) {
+        wakeLockControllerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    wakeLockControllerRef.current?.setEnabled(keepScreenAwake);
+  }, [keepScreenAwake]);
 
   const applyServerYouTubeHistory = useCallback((data) => {
     if (!data) return;
@@ -1270,6 +1324,12 @@ export default function App() {
         onVisitorNameChange={handleVisitorNameChange}
         auth={auth}
         onLogout={handleLogout}
+        keepScreenAwake={keepScreenAwake}
+        wakeLockSupported={wakeLockStatus.supported}
+        wakeLockActive={wakeLockStatus.active}
+        onToggleKeepScreenAwake={handleToggleKeepScreenAwake}
+        shortsAutoScroll={shortsAutoScroll}
+        onToggleShortsAutoScroll={handleToggleShortsAutoScroll}
       />
 
       <main
@@ -1315,6 +1375,10 @@ export default function App() {
           viewMode={viewMode}
           onToggleTheater={toggleTheaterMode}
           shortsPosition={shortsPosition}
+          keepScreenAwake={keepScreenAwake}
+          onToggleKeepScreenAwake={handleToggleKeepScreenAwake}
+          shortsAutoScroll={shortsAutoScroll}
+          onToggleShortsAutoScroll={handleToggleShortsAutoScroll}
           recommendedVideos={watchRecommended.items}
           recommendedTitle={watchRecommended.title}
           onSelectRecommendedVideo={handleSelectRecommendedVideo}
@@ -1425,6 +1489,8 @@ export default function App() {
             youtubeHistory={youtubeHistory}
             englishOnly={youtubeEnglishOnly}
             onToggleEnglishOnly={handleToggleYoutubeEnglishOnly}
+            autoScroll={shortsAutoScroll}
+            onToggleAutoScroll={handleToggleShortsAutoScroll}
             onRecommendedFeedChange={handleRecommendedFeedChange}
           />
         )}

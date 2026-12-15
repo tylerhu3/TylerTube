@@ -157,3 +157,20 @@ export function getAdjacentDomainVideo({
   if (!nextLibVideo) return null;
   return { source: "library", video: nextLibVideo };
 }
+
+/**
+ * Decide what should happen when playback finishes for a video.
+ * - Non-Shorts: delegate to standard onEnded ("ended").
+ * - Shorts with autoScroll ON and a navigable queue: advance with slide animation ("next").
+ * - Shorts with autoScroll ON and no navigable queue: let playback end ("ended").
+ * - Shorts with autoScroll OFF: loop the current Short from 0 ("loop").
+ */
+export function resolveShortEndedAction({
+  isShort = false,
+  autoScroll = false,
+  canNavigate = false
+} = {}) {
+  if (!isShort) return "ended";
+  if (autoScroll) return canNavigate ? "next" : "ended";
+  return "loop";
+}

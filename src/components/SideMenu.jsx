@@ -25,7 +25,13 @@ export default function SideMenu({
   selfVisitor = null,
   onVisitorNameChange,
   auth = null,
-  onLogout
+  onLogout,
+  keepScreenAwake = true,
+  wakeLockSupported = true,
+  wakeLockActive = false,
+  onToggleKeepScreenAwake,
+  shortsAutoScroll = false,
+  onToggleShortsAutoScroll
 }) {
   const [showAllVisitors, setShowAllVisitors] = useState(false);
   const [editingName, setEditingName] = useState(false);
@@ -365,6 +371,73 @@ export default function SideMenu({
                   <span className="side-menu-color-text">{c.name}</span>
                 </button>
               ))}
+            </div>
+          </div>
+
+          <div className="side-menu-divider" />
+
+          <div className="side-menu-section">
+            <div className="side-menu-section-title">Preferences</div>
+            <div className="side-menu-prefs">
+              <button
+                type="button"
+                role="switch"
+                aria-checked={keepScreenAwake}
+                className="side-menu-toggle-row"
+                onClick={() => onToggleKeepScreenAwake?.()}
+                title={
+                  !wakeLockSupported
+                    ? "Screen Wake Lock API is not supported in this browser"
+                    : keepScreenAwake
+                      ? wakeLockActive
+                        ? "Keep Screen Alive is ON (screen wake lock active)"
+                        : "Keep Screen Alive is ON (activates while page is visible)"
+                      : "Keep Screen Alive is OFF (screen may dim or lock)"
+                }
+              >
+                <span className="side-menu-toggle-text">
+                  <span className="side-menu-toggle-label">Keep Screen Alive</span>
+                  <span className="side-menu-toggle-desc">
+                    {!wakeLockSupported
+                      ? "Not supported in this browser"
+                      : keepScreenAwake
+                        ? wakeLockActive
+                          ? "Active · prevents screen sleep"
+                          : "Enabled · prevents screen sleep"
+                        : "Allow screen to sleep"}
+                  </span>
+                </span>
+                <span
+                  className={`side-menu-switch ${keepScreenAwake ? "on" : ""}`}
+                  aria-hidden="true"
+                />
+              </button>
+
+              <button
+                type="button"
+                role="switch"
+                aria-checked={shortsAutoScroll}
+                className="side-menu-toggle-row"
+                onClick={() => onToggleShortsAutoScroll?.()}
+                title={
+                  shortsAutoScroll
+                    ? "Auto-scrolls to the next YouTube Short when the current Short ends"
+                    : "Loops the current YouTube Short until you scroll"
+                }
+              >
+                <span className="side-menu-toggle-text">
+                  <span className="side-menu-toggle-label">Shorts Auto-Scroll</span>
+                  <span className="side-menu-toggle-desc">
+                    {shortsAutoScroll
+                      ? "Next Short when video ends"
+                      : "Loop Short until you scroll"}
+                  </span>
+                </span>
+                <span
+                  className={`side-menu-switch ${shortsAutoScroll ? "on" : ""}`}
+                  aria-hidden="true"
+                />
+              </button>
             </div>
           </div>
 

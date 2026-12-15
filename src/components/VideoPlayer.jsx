@@ -4,7 +4,7 @@ import YouTubeComments from "./YouTubeComments";
 import VideoDescription from "./VideoDescription";
 import RecommendedRail from "./RecommendedRail";
 import { getYouTubeVideoIdFromVideo } from "../lib/youtubeComments";
-import { isYouTubeVideo } from "../lib/playbackSeparation";
+import { isYouTubeVideo, resolveShortEndedAction } from "../lib/playbackSeparation";
 import {
   resolveFloatingPosition,
   computeMovedPrefs,
@@ -75,6 +75,10 @@ export default function VideoPlayer({
   onToggleTheater,
   onClose,
   shortsPosition = null,
+  keepScreenAwake = true,
+  onToggleKeepScreenAwake = null,
+  shortsAutoScroll = false,
+  onToggleShortsAutoScroll = null,
   recommendedVideos = null,
   recommendedTitle = "Recommended",
   onSelectRecommendedVideo = null,
@@ -100,7 +104,6 @@ export default function VideoPlayer({
     width: typeof window !== "undefined" ? window.innerWidth : 1280,
     height: typeof window !== "undefined" ? window.innerHeight : 800
   }));
-  const [autoNextShort, setAutoNextShort] = useState(false);
   const [shortSlideDir, setShortSlideDir] = useState("");
   const [shortsCommentsOpen, setShortsCommentsOpen] = useState(() => viewMode !== "mobile");
   const [shortsCommentCount, setShortsCommentCount] = useState(null);
@@ -231,8 +234,17 @@ export default function VideoPlayer({
   };
 
   const handlePlayerEnded = () => {
-    if (video?.isShort && !autoNextShort) {
-      canvasPlayerRef.current?.seekTo(0);
+    const action = resolveShortEndedAction({
+      isShort: Boolean(video?.isShort),
+      autoScroll: Boolean(shortsAutoScroll),
+      canNavigate: Boolean(canNavigate)
+    });
+    if (action === "loop") {
+      canvasPlayerRef.current?.restart();
+      return;
+    }
+    if (action === "next") {
+      triggerShortNav("next");
       return;
     }
     onEnded?.();
@@ -526,6 +538,10 @@ export default function VideoPlayer({
                 onNext={onNext}
                 canNavigate={canNavigate}
                 suppressClickRef={suppressVideoClickRef}
+                keepScreenAwake={keepScreenAwake}
+                onToggleKeepScreenAwake={onToggleKeepScreenAwake}
+                shortsAutoScroll={shortsAutoScroll}
+                onToggleShortsAutoScroll={onToggleShortsAutoScroll}
               />
             </div>
 
@@ -610,17 +626,23 @@ export default function VideoPlayer({
 
                 <button
                   type="button"
-                  className={`shorts-rail-btn ${autoNextShort ? "active" : ""}`}
-                  onClick={() => setAutoNextShort((prev) => !prev)}
+                  className={`shorts-rail-btn ${shortsAutoScroll ? "active" : ""}`}
+                  onClick={() => onToggleShortsAutoScroll?.()}
                   title={
-                    autoNextShort
-                      ? "Auto-Next is ON (advances when Short ends)"
-                      : "Loop is ON (repeats Short until you scroll)"
+                    shortsAutoScroll
+                      ? "Auto-Scroll is ON (automatically scrolls to next Short when video ends)"
+                      : "Auto-Scroll is OFF (loops current Short until you scroll)"
                   }
-                  aria-label="Toggle auto-next or loop"
+                  aria-label={
+                    shortsAutoScroll ? "Disable Shorts auto-scroll" : "Enable Shorts auto-scroll"
+                  }
+                  aria-pressed={shortsAutoScroll}
                 >
-                  {autoNextShort ? "⏭" : "🔁"}
+                  {shortsAutoScroll ? "⏭" : "🔁"}
                 </button>
+                <span className="shorts-rail-label">
+                  {shortsAutoScroll ? "Auto" : "Loop"}
+                </span>
 
                 {onClose && (
                   <button
